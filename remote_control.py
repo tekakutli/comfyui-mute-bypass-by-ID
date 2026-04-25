@@ -118,7 +118,10 @@ class RemoteStacker:
     @classmethod
     def INPUT_TYPES(s):
         return {
-            "required": {},
+            "required": {
+                # Add API mode control (hidden from UI but settable via API)
+                "api_mode": (["user", "mute", "bypass"], {"default": "user"}),
+            },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
             },
@@ -128,5 +131,7 @@ class RemoteStacker:
     FUNCTION = "do_nothing"
     CATEGORY = "mute bypass by ID"
 
-    def do_nothing(self, unique_id=None):
+    def do_nothing(self, api_mode, unique_id=None):
+        # When api_mode changes, store it in a property that JS will read
+        self._api_pending_mode = api_mode
         return ()

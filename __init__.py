@@ -1,4 +1,13 @@
 from .remote_control import RemoteControl, RemoteControlMulti, RemoteSwitch, RemoteSwitchMulti, RemoteStacker
+import sys
+import importlib
+
+# Try to import and setup stacker endpoints
+try:
+    from . import stacker_endpoint
+    print("[Stacker API] Endpoints registered")
+except Exception as e:
+    print(f"[Stacker API] Failed to register endpoints: {e}")
 
 NODE_CLASS_MAPPINGS = {
     "RemoteControl": RemoteControl,

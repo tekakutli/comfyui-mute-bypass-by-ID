@@ -1468,3 +1468,60 @@ app.registerExtension({
         }
     }
 });
+
+// =========================================================
+// Stacker HTTP API SSE
+// =========================================================
+(function() {
+    let eventSource = null;
+
+    function connectSSE() {
+        if (eventSource) {
+            eventSource.close();
+        }
+
+        eventSource = new EventSource('/stacker/events');
+
+        eventSource.onmessage = function(event) {
+            try {
+                const data = JSON.parse(event.data);
+                const stacker = app.graph._nodes.find(n =>
+                    n.comfyClass === "RemoteStacker" && n.id === data.node_id
+                );
+                if (stacker && data.mode) {
+                    console.log(`[Stacker SSE] Applying mode ${data.mode} to node ${data.node_id}`);
+                    stacker.properties._rcStackerMode = data.mode;
+                    if (window._rcStackerApplyGlobal) {
+                        window._rcStackerApplyGlobal(stacker);
+                    }
+                    app.canvas.setDirty(true, true);
+                }
+            } catch(e) {
+                console.error("[Stacker SSE] Error:", e);
+            }
+        };
+
+        eventSource.onerror = function() {
+            console.warn("[Stacker SSE] Connection lost, reconnecting in 2s...");
+            eventSource.close();
+            eventSource = null;
+            setTimeout(connectSSE, 2000);
+        };
+
+        console.log("[Stacker SSE] Connected");
+    }
+
+    // Start SSE when app is ready
+    if (typeof app !== 'undefined' && app.graph) {
+        connectSSE();
+    } else {
+        const waitForApp = setInterval(() => {
+            if (typeof app !== 'undefined' && app.graph) {
+                clearInterval(waitForApp);
+                connectSSE();
+            }
+        }, 100);
+    }
+})();
+
+window._rcStackerApplyGlobal = _rcStackerApplyGlobal;

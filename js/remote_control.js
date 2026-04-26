@@ -1525,3 +1525,86 @@ app.registerExtension({
 })();
 
 window._rcStackerApplyGlobal = _rcStackerApplyGlobal;
+
+// =========================================================
+// Stacker Mode Controller Bridge
+// =========================================================
+
+function getConnectedModeController(stackerNode) {
+    if (!stackerNode.inputs) return null;
+
+    for (const input of stackerNode.inputs) {
+        if (input.name === "mode_signal" && input.link !== null) {
+            const link = app.graph.links[input.link];
+            if (link) {
+                const sourceNode = app.graph.getNodeById(link.origin_id);
+                if (sourceNode && sourceNode.comfyClass === "StackerModeController") {
+                    return sourceNode;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+function updateControllerFromStacker(stackerNode) {
+    const controller = getConnectedModeController(stackerNode);
+    if (!controller) return;
+
+    const currentMode = stackerNode.properties._rcStackerMode || "user";
+    const modeWidget = controller.widgets?.find(w => w.name === "mode");
+
+    if (modeWidget && modeWidget.value !== currentMode) {
+        modeWidget.value = currentMode;
+        if (modeWidget.callback) {
+            modeWidget.callback(currentMode);
+        }
+        console.log(`[Stacker Bridge] Updated controller mode to ${currentMode}`);
+    }
+}
+
+function monitorStackerControllerConnections() {
+    const stackers = app.graph._nodes.filter(n => n.comfyClass === "RemoteStacker");
+
+    for (const stacker of stackers) {
+        const controller = getConnectedModeController(stacker);
+
+        if (controller) {
+            // Get current mode from controller
+            const modeWidget = controller.widgets?.find(w => w.name === "mode");
+            if (modeWidget) {
+                // Check if controller mode changed externally (user clicked dropdown)
+                if (modeWidget._lastSentValue !== modeWidget.value) {
+                    modeWidget._lastSentValue = modeWidget.value;
+
+                    // Apply to stacker
+                    stacker.properties._rcStackerMode = modeWidget.value;
+                    if (window._rcStackerApplyGlobal) {
+                        window._rcStackerApplyGlobal(stacker);
+                    } else if (typeof _rcStackerApplyGlobal !== 'undefined') {
+                        _rcStackerApplyGlobal(stacker);
+                    }
+                    app.canvas.setDirty(true, true);
+                    console.log(`[Stacker Bridge] Applied mode ${modeWidget.value} from controller`);
+                }
+            }
+
+            // Sync controller if stacker changed externally
+            updateControllerFromStacker(stacker);
+        }
+    }
+
+    setTimeout(monitorStackerControllerConnections, 200);
+}
+
+// Initialize after app is ready
+if (typeof app !== 'undefined' && app.graph) {
+    setTimeout(monitorStackerControllerConnections, 1000);
+} else {
+    const waitForApp = setInterval(() => {
+        if (typeof app !== 'undefined' && app.graph) {
+            clearInterval(waitForApp);
+            setTimeout(monitorStackerControllerConnections, 1000);
+        }
+    }, 100);
+}

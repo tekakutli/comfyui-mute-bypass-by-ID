@@ -122,6 +122,9 @@ class RemoteStacker:
                 # Add API mode control (hidden from UI but settable via API)
                 "api_mode": (["user", "mute", "bypass"], {"default": "user"}),
             },
+            "optional": {
+                "mode_signal": ("STACKER_MODE",),
+            },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
             },

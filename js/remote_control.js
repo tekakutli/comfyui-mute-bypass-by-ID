@@ -1560,26 +1560,30 @@ function getConnectedStacker(controllerNode) {
 }
 
 // =========================================================
-// STACKER NODE OWNS THE PARAMETER DEFAULT RESTORE
+// STACKER NODE OWNS THE TARGET MODE VARIABLE
 // =========================================================
 
-function injectStackerParameterRestore(stackerNode, parameterNode) {
-    if (stackerNode._hasParameterRestore) return;
+function injectStackerTargetMode(stackerNode, parameterNode) {
+    if (stackerNode._hasTargetMode) return;
 
-    const defaultWidget = parameterNode.widgets?.find(w => w.name === "default");
-    const nameWidget = parameterNode.widgets?.find(w => w.name === "name");
-    if (!defaultWidget || !nameWidget) return;
+    const defaultWidget = parameterNode?.widgets?.find(w => w.name === "default");
 
-    // Method: Update the restore point to current default
-    stackerNode.updateParameterRestorePoint = function() {
-        const paramDefault = parameterNode.widgets?.find(w => w.name === "default")?.value;
-        if (paramDefault !== undefined) {
-            this._parameterRestoreValue = paramDefault;
-            console.log(`[Stacker] Restore point updated to "${paramDefault}"`);
+    // Inject the target mode variable into the Stacker node
+    // Initial value: read from Parameter's current default, or "mute" as fallback
+    stackerNode._targetDefaultMode = defaultWidget ? defaultWidget.value : "mute";
+    stackerNode._hasTargetMode = true;
+    console.log(`[Stacker] Injected _targetDefaultMode = "${stackerNode._targetDefaultMode}"`);
+
+    // Method: Update the target mode from Parameter's default
+    stackerNode.updateTargetMode = function() {
+        const newValue = parameterNode?.widgets?.find(w => w.name === "default")?.value;
+        if (newValue !== undefined && this._targetDefaultMode !== newValue) {
+            this._targetDefaultMode = newValue;
+            console.log(`[Stacker] _targetDefaultMode updated to "${newValue}" (from Parameter node)`);
         }
     };
 
-    // Method: Temporarily set default and restore after sync (WITH DEBOUNCE)
+    // Method: Sync the temporary mode to Krita, then restore/apply the stored target mode
     stackerNode.syncParameterToKrita = function(tempMode) {
         if (!parameterNode) return false;
 
@@ -1587,35 +1591,35 @@ function injectStackerParameterRestore(stackerNode, parameterNode) {
         const nameWidget = parameterNode.widgets?.find(w => w.name === "name");
         if (!defaultWidget || !nameWidget) return false;
 
-        // Capture original values immediately
-        const originalDefault = defaultWidget.value;
+        const targetMode = this._targetDefaultMode || "mute";
         const originalName = nameWidget.value;
-        const restoreValue = this._parameterRestoreValue !== undefined ? this._parameterRestoreValue : originalDefault;
+        const zeroWidthSpace = "\u200B";
 
-        console.log(`[Stacker] Request: ${tempMode} (restore point: ${restoreValue})`);
+        console.log(`[Stacker] Phase 1: temporarily set default to "${tempMode}" for Krita sync`);
+        console.log(`[Stacker] Phase 2: final default will restore to "${targetMode}"`);
 
-        // Store pending sync data on the parameter node (shared across calls)
-        parameterNode._pendingMode = tempMode;
-        parameterNode._pendingStackerRestoreValue = restoreValue;
+        // Store pending sync data on the parameter node
+        parameterNode._pendingTempMode = tempMode;
+        parameterNode._pendingTargetMode = targetMode;
         parameterNode._pendingOriginalName = originalName;
 
-        // If a sync is already scheduled, don't schedule another
+        // If a sync is already scheduled, only update the pending modes
         if (parameterNode._syncScheduled) {
-            console.log(`[Krita] Sync already scheduled, updating pending mode to ${tempMode}`);
+            console.log(`[Krita] Sync already scheduled, updating pending modes`);
             return true;
         }
 
         // Schedule the sync to run in the next animation frame
         parameterNode._syncScheduled = true;
         requestAnimationFrame(() => {
-            const finalMode = parameterNode._pendingMode;
-            const capturedRestoreValue = parameterNode._pendingStackerRestoreValue;
+            const finalTempMode = parameterNode._pendingTempMode;
+            const finalTargetMode = parameterNode._pendingTargetMode;
             const capturedOriginalName = parameterNode._pendingOriginalName;
 
-            console.log(`[Krita] Executing sync for final mode: ${finalMode} (restore: ${capturedRestoreValue})`);
+            console.log(`[Krita] Executing sync: temp="${finalTempMode}" target="${finalTargetMode}"`);
 
-            delete parameterNode._pendingMode;
-            delete parameterNode._pendingStackerRestoreValue;
+            delete parameterNode._pendingTempMode;
+            delete parameterNode._pendingTargetMode;
             delete parameterNode._pendingOriginalName;
             delete parameterNode._syncScheduled;
 
@@ -1626,23 +1630,15 @@ function injectStackerParameterRestore(stackerNode, parameterNode) {
                 console.log(`[Krita] Cancelled previous timers`);
             }
 
-            const zeroWidthSpace = "\u200B";
-            const needsDefaultChange = (capturedRestoreValue !== finalMode);
-
             // Store original resize
             const originalResize = parameterNode.onResize;
             parameterNode.onResize = null;
 
-            // Change default if needed (but ALWAYS toggle name)
-            if (needsDefaultChange) {
-                console.log(`[Krita] Changing default from "${capturedRestoreValue}" to "${finalMode}"`);
-                defaultWidget.value = finalMode;
-                if (defaultWidget.callback) defaultWidget.callback(finalMode);
-            } else {
-                console.log(`[Krita] Default unchanged (${finalMode}), but still forcing refresh`);
-            }
+            // Phase 1: Set default to the temporary mode (new Stacker mode)
+            defaultWidget.value = finalTempMode;
+            if (defaultWidget.callback) defaultWidget.callback(finalTempMode);
 
-            // ALWAYS toggle name (triggers Krita reload even when mode unchanged)
+            // Toggle name to trigger Krita reload
             nameWidget.value = capturedOriginalName + zeroWidthSpace;
             if (nameWidget.callback) nameWidget.callback(nameWidget.value);
 
@@ -1661,51 +1657,37 @@ function injectStackerParameterRestore(stackerNode, parameterNode) {
                     app.api.dispatchEvent(new CustomEvent('graphChanged'));
                 }
 
-                // Restore original restore point (if we changed it)
-                if (needsDefaultChange) {
-                    console.log(`[Krita] Scheduling default restore to "${capturedRestoreValue}" in 100ms`);
-                    parameterNode._kritaSyncTimer2 = setTimeout(() => {
-                        console.log(`[Krita] Restoring default to "${capturedRestoreValue}"`);
-                        defaultWidget.value = capturedRestoreValue;
-                        if (defaultWidget.callback) defaultWidget.callback(capturedRestoreValue);
+                // Phase 2: Set default to the stored target mode
+                console.log(`[Krita] Restoring default to target mode: "${finalTargetMode}"`);
+                defaultWidget.value = finalTargetMode;
+                if (defaultWidget.callback) defaultWidget.callback(finalTargetMode);
 
-                        parameterNode.onResize = originalResize;
-                        if (parameterNode.onResize) parameterNode.onResize();
-                        app.canvas.setDirty(true, true);
+                // Restore resize
+                parameterNode.onResize = originalResize;
+                if (parameterNode.onResize) parameterNode.onResize();
+                app.canvas.setDirty(true, true);
 
-                        console.log(`[Krita] Sync complete, default restored`);
+                console.log(`[Krita] Sync complete, default is now "${finalTargetMode}"`);
 
-                        delete parameterNode._kritaSyncTimer;
-                        delete parameterNode._kritaSyncTimer2;
-                    }, 100);
-                } else {
-                    console.log(`[Krita] No default change, restoring resize immediately`);
-                    parameterNode.onResize = originalResize;
-                    if (parameterNode.onResize) parameterNode.onResize();
-                    app.canvas.setDirty(true, true);
-
-                    delete parameterNode._kritaSyncTimer;
-                    delete parameterNode._kritaSyncTimer2;
-                }
+                delete parameterNode._kritaSyncTimer;
+                delete parameterNode._kritaSyncTimer2;
             }, 100);
         });
 
         return true;
     };
 
-    // Initialize restore point
-    stackerNode._parameterRestoreValue = defaultWidget.value;
-    stackerNode._hasParameterRestore = true;
-    console.log(`[Stacker] Parameter restore handler attached (restore point: "${stackerNode._parameterRestoreValue}")`);
-
-    // Watch for manual changes to Parameter's default (so restore point updates)
-    const originalDefaultCallback = defaultWidget.callback;
-    defaultWidget.callback = function(value) {
-        if (originalDefaultCallback) originalDefaultCallback(value);
-        if (stackerNode && stackerNode.updateParameterRestorePoint) {
-            stackerNode.updateParameterRestorePoint();
-        }
-    };
+    // Watch for manual changes to Parameter's default (update Stacker's variable)
+    if (defaultWidget) {
+        const originalDefaultCallback = defaultWidget.callback;
+        defaultWidget.callback = function(value) {
+            if (originalDefaultCallback) originalDefaultCallback(value);
+            if (stackerNode && stackerNode.updateTargetMode) {
+                stackerNode.updateTargetMode();
+            }
+        };
+        console.log(`[Stacker] Watching Parameter default changes`);
+    }
 }
 
 // =========================================================
@@ -1715,9 +1697,9 @@ function injectStackerParameterRestore(stackerNode, parameterNode) {
 function injectStackerListener(stackerNode, controllerNode, parameterNode) {
     if (stackerNode._hasListener) return;
 
-    // Inject parameter restore methods if parameterNode exists
-    if (parameterNode && !stackerNode._hasParameterRestore) {
-        injectStackerParameterRestore(stackerNode, parameterNode);
+    // Inject target mode variable if parameterNode exists
+    if (parameterNode && !stackerNode._hasTargetMode) {
+        injectStackerTargetMode(stackerNode, parameterNode);
     }
 
     // Store original onMouseDown before wrapping
@@ -1856,8 +1838,8 @@ function cleanupConnections() {
     for (const stacker of stackers) {
         delete stacker._hasListener;
         delete stacker._connectedController;
-        delete stacker._hasParameterRestore;
-        delete stacker._parameterRestoreValue;
+        delete stacker._hasTargetMode;
+        delete stacker._targetDefaultMode;
         if (stacker._originalOnMouseDown) {
             stacker.onMouseDown = stacker._originalOnMouseDown;
             delete stacker._originalOnMouseDown;
@@ -1954,6 +1936,11 @@ function processAllConnections() {
 
             // Inject controller listeners
             injectControllerListener(controller, stacker, parameterNode);
+
+            // Re-read the target mode from Parameter node after injection
+            if (stacker && stacker.updateTargetMode) {
+                stacker.updateTargetMode();
+            }
 
             // Initial sync: update parameter name based on current nickname and stacker ID
             if (parameterNode && parameterNode.setName) {

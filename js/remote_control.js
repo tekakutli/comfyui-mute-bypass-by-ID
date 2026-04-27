@@ -1560,24 +1560,82 @@ function getConnectedStacker(controllerNode) {
 }
 
 // =========================================================
+// FORCE KRITA DROPDOWN UPDATE (ZERO-WIDTH SPACE TRICK)
+// =========================================================
+
+function forceKritaDropdownUpdate(parameterNode, newMode) {
+    if (!parameterNode) return false;
+
+    const defaultWidget = parameterNode.widgets?.find(w => w.name === "default");
+    const nameWidget = parameterNode.widgets?.find(w => w.name === "name");
+    if (!defaultWidget || !nameWidget) return false;
+
+    const originalDefault = defaultWidget.value;
+    const originalName = nameWidget.value;
+    const zeroWidthSpace = "\u200B";
+
+    if (originalDefault === newMode) return false;
+
+    console.log(`[Krita] Updating dropdown to "${newMode}" for parameter ${parameterNode.id}`);
+
+    // Step 1: Set default to new mode
+    defaultWidget.value = newMode;
+    if (defaultWidget.callback) defaultWidget.callback(newMode);
+
+    // Step 2: Add zero-width space to name (triggers Krita reload)
+    nameWidget.value = originalName + zeroWidthSpace;
+    if (nameWidget.callback) nameWidget.callback(nameWidget.value);
+
+    // Step 3: Force graph change
+    if (app.api && app.api.dispatchEvent) {
+        app.api.dispatchEvent(new CustomEvent('graphChanged'));
+    }
+
+    // Step 4: Restore original name
+    setTimeout(() => {
+        nameWidget.value = originalName;
+        if (nameWidget.callback) nameWidget.callback(originalName);
+
+        // Step 5: Force another graph change
+        if (app.api && app.api.dispatchEvent) {
+            app.api.dispatchEvent(new CustomEvent('graphChanged'));
+        }
+
+        // Step 6: Restore original default
+        setTimeout(() => {
+            defaultWidget.value = originalDefault;
+            if (defaultWidget.callback) defaultWidget.callback(originalDefault);
+            console.log(`[Krita] Dropdown update complete for parameter ${parameterNode.id}`);
+        }, 100);
+    }, 100);
+
+    return true;
+}
+
+// =========================================================
 // INJECT LISTENER INTO STACKER NODE
 // =========================================================
 
-function injectStackerListener(stackerNode, controllerNode) {
+function injectStackerListener(stackerNode, controllerNode, parameterNode) {
     if (stackerNode._hasListener) return;
 
-    // Store the original onMouseDown to preserve existing behavior
     const originalOnMouseDown = stackerNode.onMouseDown;
 
-    // Wrap onMouseDown to detect mode changes
     stackerNode.onMouseDown = function(e, pos, canvas) {
         const result = originalOnMouseDown ? originalOnMouseDown.apply(this, arguments) : undefined;
 
-        // After click, check if mode changed and notify controller
         const newMode = this.properties._rcStackerMode || "user";
+
+        // Notify controller
         if (controllerNode._onStackerModeChanged) {
             controllerNode._onStackerModeChanged(newMode);
         }
+
+        // Force Krita dropdown to update
+        if (parameterNode) {
+            forceKritaDropdownUpdate(parameterNode, newMode);
+        }
+
         return result;
     };
 
@@ -1587,7 +1645,7 @@ function injectStackerListener(stackerNode, controllerNode) {
 }
 
 // =========================================================
-// INJECT LISTENER INTO CONTROLLER NODE (for dropdown changes)
+// INJECT LISTENER INTO CONTROLLER NODE
 // =========================================================
 
 function injectControllerListener(controllerNode, stackerNode, parameterNode) {
@@ -1600,7 +1658,6 @@ function injectControllerListener(controllerNode, stackerNode, parameterNode) {
         modeWidget.callback = function(value) {
             if (originalCallback) originalCallback(value);
 
-            // Apply to stacker
             if (stackerNode) {
                 stackerNode.properties._rcStackerMode = value;
                 if (window._rcStackerApplyGlobal) {
@@ -1609,17 +1666,21 @@ function injectControllerListener(controllerNode, stackerNode, parameterNode) {
                 app.canvas.setDirty(true, true);
                 console.log(`[Event] Controller ${controllerNode.id} -> Stacker mode = ${value}`);
             }
+
+            // Force Krita dropdown to update
+            if (parameterNode) {
+                forceKritaDropdownUpdate(parameterNode, value);
+            }
         };
     }
 
     // Watch nickname changes
-    const nicknameWidget = controllerNode.widgets?.find(w => w.name === "name");
+    const nicknameWidget = controllerNode.widgets?.find(w => w.name === "nickname");
     if (nicknameWidget) {
         const originalCallback = nicknameWidget.callback;
         nicknameWidget.callback = function(value) {
             if (originalCallback) originalCallback(value);
 
-            // Update parameter node name via injected method
             if (parameterNode && parameterNode.setName) {
                 const stackerId = stackerNode ? String(stackerNode.id) : "";
                 const newName = stackerId && value ? `${value}_stacker_${stackerId}` : (stackerId ? `stacker_${stackerId}` : (value || "mode"));
@@ -1673,7 +1734,33 @@ function injectParameterSetName(parameterNode) {
 }
 
 // =========================================================
-// WATCH FOR NEW CONNECTIONS (Runs once on graph change events)
+// CLEANUP OLD CONNECTIONS (for rebuild on graph changes)
+// =========================================================
+
+function cleanupConnections() {
+    // Reset all injected flags to force re-injection on next connection
+    const stackers = app.graph._nodes.filter(n => n.comfyClass === "RemoteStacker");
+    for (const stacker of stackers) {
+        delete stacker._hasListener;
+        delete stacker._connectedController;
+    }
+
+    const controllers = app.graph._nodes.filter(n => n.comfyClass === "StackerModeController");
+    for (const controller of controllers) {
+        delete controller._hasListener;
+        delete controller._onStackerModeChanged;
+    }
+
+    const parameters = app.graph._nodes.filter(n => n.comfyClass === "ETN_Parameter");
+    for (const param of parameters) {
+        delete param._hasSetName;
+    }
+
+    console.log("[Inject] Cleaned up old connections, ready for rebuild");
+}
+
+// =========================================================
+// PROCESS ALL CONNECTIONS (Rebuilds pipes on graph changes)
 // =========================================================
 
 let isProcessingConnection = false;
@@ -1683,6 +1770,9 @@ function processAllConnections() {
     isProcessingConnection = true;
 
     try {
+        // Clean up before rebuilding (ensures fresh state on page reloads)
+        cleanupConnections();
+
         const controllers = app.graph._nodes.filter(n => n.comfyClass === "StackerModeController");
 
         for (const controller of controllers) {
@@ -1726,10 +1816,10 @@ function processAllConnections() {
 
             // Inject listeners if Stacker exists
             if (stacker) {
-                injectStackerListener(stacker, controller);
+                injectStackerListener(stacker, controller, parameterNode);
             }
 
-            // Inject controller listeners (this also handles nickname -> parameter updates)
+            // Inject controller listeners
             injectControllerListener(controller, stacker, parameterNode);
 
             // Initial sync: update parameter name based on current nickname and stacker ID
@@ -1757,7 +1847,6 @@ function initEventDrivenSystem() {
         const originalChange = app.graph.change;
         app.graph.change = function() {
             const result = originalChange.apply(this, arguments);
-            // Debounce to avoid multiple rapid calls
             clearTimeout(window._connectionDebounce);
             window._connectionDebounce = setTimeout(processAllConnections, 50);
             return result;
@@ -1771,6 +1860,11 @@ function initEventDrivenSystem() {
             window._connectionDebounce = setTimeout(processAllConnections, 50);
         });
     }
+
+    // Listen for page reload/rehydration
+    window.addEventListener('load', () => {
+        setTimeout(processAllConnections, 500);
+    });
 
     console.log("[Stacker Bridge] Pure event-driven system active (no polling)");
 }

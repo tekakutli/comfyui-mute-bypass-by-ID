@@ -1527,9 +1527,10 @@ app.registerExtension({
 window._rcStackerApplyGlobal = _rcStackerApplyGlobal;
 
 // =========================================================
-// 1. HELPERS & CORE SYNC LOGIC
+// PURE EVENT-DRIVEN STACKER CONTROLLER (NO POLLING)
 // =========================================================
 
+// Helper: find connected Mode Controller for a Stacker
 function getConnectedModeController(stackerNode) {
     if (!stackerNode.inputs) return null;
     for (const input of stackerNode.inputs) {
@@ -1546,161 +1547,245 @@ function getConnectedModeController(stackerNode) {
     return null;
 }
 
-function updateControllerFromStacker(stackerNode) {
-    const controller = getConnectedModeController(stackerNode);
-    if (!controller) return;
-
-    const currentMode = stackerNode.properties._rcStackerMode || "user";
-    const modeWidget = controller.widgets?.find(w => w.name === "mode");
-
-    if (modeWidget && modeWidget.value !== currentMode) {
-        modeWidget.value = currentMode;
-        if (modeWidget.callback) modeWidget.callback(currentMode);
-        console.log(`[Sync] Controller updated to ${currentMode}`);
-    }
-}
-
-// =========================================================
-// 2. MONITOR STACKER-CONTROLLER CONNECTION (BIDIRECTIONAL)
-// =========================================================
-
-function monitorStackerControllerConnections() {
+// Helper: find connected Stacker for a Controller
+function getConnectedStacker(controllerNode) {
     const stackers = app.graph._nodes.filter(n => n.comfyClass === "RemoteStacker");
-
     for (const stacker of stackers) {
         const controller = getConnectedModeController(stacker);
-
-        if (controller) {
-            const modeWidget = controller.widgets?.find(w => w.name === "mode");
-            if (modeWidget) {
-                // Controller dropdown changed -> update Stacker
-                if (modeWidget._lastSentValue !== modeWidget.value) {
-                    modeWidget._lastSentValue = modeWidget.value;
-                    stacker.properties._rcStackerMode = modeWidget.value;
-                    if (window._rcStackerApplyGlobal) {
-                        window._rcStackerApplyGlobal(stacker);
-                    } else if (typeof _rcStackerApplyGlobal !== 'undefined') {
-                        _rcStackerApplyGlobal(stacker);
-                    }
-                    app.canvas.setDirty(true, true);
-                    console.log(`[Sync] Stacker set to ${modeWidget.value}`);
-                }
-            }
-            updateControllerFromStacker(stacker);
+        if (controller === controllerNode) {
+            return stacker;
         }
     }
-    setTimeout(monitorStackerControllerConnections, 200);
+    return null;
 }
 
 // =========================================================
-// 3. UPDATE CONTROLLER FIELDS & RENAME ETN_PARAMETER
+// INJECT LISTENER INTO STACKER NODE
 // =========================================================
 
-function updateControllerFields() {
-    const controllers = app.graph._nodes.filter(n => n.comfyClass === "StackerModeController");
+function injectStackerListener(stackerNode, controllerNode) {
+    if (stackerNode._hasListener) return;
 
-    for (const controller of controllers) {
-        // Find which Stacker this controller is connected to
-        let connectedStackerId = "";
-        const stackers = app.graph._nodes.filter(n => n.comfyClass === "RemoteStacker");
-        for (const stacker of stackers) {
-            const connectedController = getConnectedModeController(stacker);
-            if (connectedController === controller) {
-                connectedStackerId = String(stacker.id);
-                break;
-            }
+    // Store the original onMouseDown to preserve existing behavior
+    const originalOnMouseDown = stackerNode.onMouseDown;
+
+    // Wrap onMouseDown to detect mode changes
+    stackerNode.onMouseDown = function(e, pos, canvas) {
+        const result = originalOnMouseDown ? originalOnMouseDown.apply(this, arguments) : undefined;
+
+        // After click, check if mode changed and notify controller
+        const newMode = this.properties._rcStackerMode || "user";
+        if (controllerNode._onStackerModeChanged) {
+            controllerNode._onStackerModeChanged(newMode);
         }
+        return result;
+    };
 
-        // Update hidden ID widget
-        const idWidget = controller.widgets?.find(w => w.name === "connected_stacker_id");
-        if (idWidget && idWidget.value !== connectedStackerId) {
-            idWidget.value = connectedStackerId;
-            if (idWidget.callback) idWidget.callback(connectedStackerId);
+    stackerNode._hasListener = true;
+    stackerNode._connectedController = controllerNode;
+    console.log(`[Inject] Stacker ${stackerNode.id} -> listener attached`);
+}
+
+// =========================================================
+// INJECT LISTENER INTO CONTROLLER NODE (for dropdown changes)
+// =========================================================
+
+function injectControllerListener(controllerNode, stackerNode, parameterNode) {
+    if (controllerNode._hasListener) return;
+
+    // Watch the mode dropdown for changes
+    const modeWidget = controllerNode.widgets?.find(w => w.name === "mode");
+    if (modeWidget) {
+        const originalCallback = modeWidget.callback;
+        modeWidget.callback = function(value) {
+            if (originalCallback) originalCallback(value);
+
+            // Apply to stacker
+            if (stackerNode) {
+                stackerNode.properties._rcStackerMode = value;
+                if (window._rcStackerApplyGlobal) {
+                    window._rcStackerApplyGlobal(stackerNode);
+                }
+                app.canvas.setDirty(true, true);
+                console.log(`[Event] Controller ${controllerNode.id} -> Stacker mode = ${value}`);
+            }
+        };
+    }
+
+    // Watch nickname changes
+    const nicknameWidget = controllerNode.widgets?.find(w => w.name === "name");
+    if (nicknameWidget) {
+        const originalCallback = nicknameWidget.callback;
+        nicknameWidget.callback = function(value) {
+            if (originalCallback) originalCallback(value);
+
+            // Update parameter node name via injected method
+            if (parameterNode && parameterNode.setName) {
+                const stackerId = stackerNode ? String(stackerNode.id) : "";
+                const newName = stackerId && value ? `${value}_stacker_${stackerId}` : (stackerId ? `stacker_${stackerId}` : (value || "mode"));
+                parameterNode.setName(newName, true);
+            }
+            console.log(`[Event] Controller ${controllerNode.id} -> nickname = ${value}`);
+        };
+    }
+
+    // Method for Stacker to call when its mode changes
+    controllerNode._onStackerModeChanged = function(mode) {
+        const modeWidget = controllerNode.widgets?.find(w => w.name === "mode");
+        if (modeWidget && modeWidget.value !== mode) {
+            modeWidget.value = mode;
+            if (modeWidget.callback) modeWidget.callback(mode);
+            console.log(`[Event] Stacker -> Controller ${controllerNode.id} mode = ${mode}`);
+        }
+    };
+
+    controllerNode._hasListener = true;
+    console.log(`[Inject] Controller ${controllerNode.id} -> listeners attached`);
+}
+
+// =========================================================
+// INJECT SETNAME INTO ETN_PARAMETER NODE
+// =========================================================
+
+function injectParameterSetName(parameterNode) {
+    if (parameterNode._hasSetName) return;
+
+    parameterNode.setName = function(newName, triggerSync = true) {
+        const nameWidget = this.widgets?.find(w => w.name === "name");
+        if (!nameWidget) return false;
+
+        if (nameWidget.value !== newName) {
+            nameWidget.value = newName;
+            if (nameWidget.callback) nameWidget.callback(newName);
+
+            if (triggerSync && app.api && app.api.dispatchEvent) {
+                app.api.dispatchEvent(new CustomEvent('graphChanged'));
+            }
+
+            if (this.onResize) this.onResize();
             app.canvas.setDirty(true, true);
         }
+        return true;
+    };
 
-        const nicknameWidget = controller.widgets?.find(w => w.name === "nickname");
-        const nickname = nicknameWidget?.value || "";
+    parameterNode._hasSetName = true;
+    console.log(`[Inject] Parameter ${parameterNode.id} -> setName() added`);
+}
 
-        // Update connected ETN_Parameter node's name
-        if (controller.inputs) {
-            for (const input of controller.inputs) {
-                if (input.name === "mode" && input.link !== null) {
-                    const link = app.graph.links[input.link];
-                    if (link) {
-                        const sourceNode = app.graph.getNodeById(link.origin_id);
-                        if (sourceNode && sourceNode.comfyClass === "ETN_Parameter") {
-                            const nameWidget = sourceNode.widgets?.find(w => w.name === "name");
-                            if (nameWidget) {
-                                let newName = "mode";
-                                if (connectedStackerId && nickname) newName = `${nickname}_stacker_${connectedStackerId}`;
-                                else if (connectedStackerId) newName = `stacker_${connectedStackerId}`;
-                                else if (nickname) newName = nickname;
+// =========================================================
+// WATCH FOR NEW CONNECTIONS (Runs once on graph change events)
+// =========================================================
 
-                                if (nameWidget.value !== newName) {
-                                    // Change the value
-                                    nameWidget.value = newName;
-                                    if (nameWidget.callback) nameWidget.callback(newName);
+let isProcessingConnection = false;
 
-                                    // --- KRITA SYNC: trigger graphChanged event ---
-                                    if (app.api && app.api.dispatchEvent) {
-                                        const graphChangedEvent = new CustomEvent('graphChanged');
-                                        app.api.dispatchEvent(graphChangedEvent);
-                                        console.log(`[Krita] Synced ${sourceNode.id} -> ${newName}`);
-                                    }
+function processAllConnections() {
+    if (isProcessingConnection) return;
+    isProcessingConnection = true;
 
-                                    // Force UI refresh
-                                    if (sourceNode.onResize) sourceNode.onResize();
-                                    app.canvas.setDirty(true, true);
-                                }
+    try {
+        const controllers = app.graph._nodes.filter(n => n.comfyClass === "StackerModeController");
+
+        for (const controller of controllers) {
+            // Find connected Stacker
+            const stacker = getConnectedStacker(controller);
+
+            // Find connected Parameter node (via controller's mode input)
+            let parameterNode = null;
+            if (controller.inputs) {
+                for (const input of controller.inputs) {
+                    if (input.name === "mode" && input.link !== null) {
+                        const link = app.graph.links[input.link];
+                        if (link) {
+                            const sourceNode = app.graph.getNodeById(link.origin_id);
+                            if (sourceNode && sourceNode.comfyClass === "ETN_Parameter") {
+                                parameterNode = sourceNode;
+                                injectParameterSetName(parameterNode);
                             }
                         }
                     }
                 }
             }
-        }
 
-        // Update placeholder text
-        if (nicknameWidget && connectedStackerId) {
-            const expectedDisplay = `Connected to Stacker #${connectedStackerId}`;
-            if (nicknameWidget.placeholder !== expectedDisplay && !nickname) {
-                nicknameWidget.placeholder = expectedDisplay;
-                if (controller.onResize) controller.onResize();
-                app.canvas.setDirty(true, true);
+            // Update controller's hidden connected_stacker_id widget
+            const idWidget = controller.widgets?.find(w => w.name === "connected_stacker_id");
+            const stackerId = stacker ? String(stacker.id) : "";
+            if (idWidget && idWidget.value !== stackerId) {
+                idWidget.value = stackerId;
+                if (idWidget.callback) idWidget.callback(stackerId);
+            }
+
+            // Update placeholder text
+            const nicknameWidget = controller.widgets?.find(w => w.name === "nickname");
+            if (nicknameWidget && stackerId) {
+                const expectedDisplay = `Connected to Stacker #${stackerId}`;
+                if (nicknameWidget.placeholder !== expectedDisplay && !nicknameWidget.value) {
+                    nicknameWidget.placeholder = expectedDisplay;
+                    if (controller.onResize) controller.onResize();
+                }
+            }
+
+            // Inject listeners if Stacker exists
+            if (stacker) {
+                injectStackerListener(stacker, controller);
+            }
+
+            // Inject controller listeners (this also handles nickname -> parameter updates)
+            injectControllerListener(controller, stacker, parameterNode);
+
+            // Initial sync: update parameter name based on current nickname and stacker ID
+            if (parameterNode && parameterNode.setName) {
+                const nickname = nicknameWidget?.value || "";
+                const newName = stackerId && nickname ? `${nickname}_stacker_${stackerId}` : (stackerId ? `stacker_${stackerId}` : (nickname || "mode"));
+                parameterNode.setName(newName, true);
             }
         }
+    } finally {
+        isProcessingConnection = false;
+    }
+}
 
-        // Persist data
-        if (connectedStackerId) {
-            controller.properties._connected_stacker_id = connectedStackerId;
-            if (nickname) controller.properties._nickname = nickname;
-        } else {
-            controller.properties._connected_stacker_id = "";
+// =========================================================
+// LISTEN FOR GRAPH CHANGES (Connections added/removed)
+// =========================================================
+
+function initEventDrivenSystem() {
+    // Process existing connections
+    processAllConnections();
+
+    // Listen for graph changes (connections, node additions)
+    if (app.graph && app.graph.change) {
+        const originalChange = app.graph.change;
+        app.graph.change = function() {
+            const result = originalChange.apply(this, arguments);
+            // Debounce to avoid multiple rapid calls
+            clearTimeout(window._connectionDebounce);
+            window._connectionDebounce = setTimeout(processAllConnections, 50);
+            return result;
+        };
+    }
+
+    // Also listen for node additions
+    if (app.graph && app.graph.on) {
+        app.graph.on("nodeAdded", () => {
+            clearTimeout(window._connectionDebounce);
+            window._connectionDebounce = setTimeout(processAllConnections, 50);
+        });
+    }
+
+    console.log("[Stacker Bridge] Pure event-driven system active (no polling)");
+}
+
+// =========================================================
+// INITIALIZATION
+// =========================================================
+
+if (typeof app !== 'undefined' && app.graph) {
+    initEventDrivenSystem();
+} else {
+    const waitForApp = setInterval(() => {
+        if (typeof app !== 'undefined' && app.graph) {
+            clearInterval(waitForApp);
+            initEventDrivenSystem();
         }
-    }
-    setTimeout(updateControllerFields, 500);
+    }, 100);
 }
-
-// =========================================================
-// 4. INITIALIZATION
-// =========================================================
-
-function init() {
-    if (typeof app !== 'undefined' && app.graph) {
-        monitorStackerControllerConnections();
-        updateControllerFields();
-        console.log("[Stacker Bridge] Active");
-    } else {
-        setTimeout(init, 100);
-    }
-}
-
-init();
-
-
-
-
-
-
-
-

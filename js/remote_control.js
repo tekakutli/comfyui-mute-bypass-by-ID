@@ -1608,3 +1608,124 @@ if (typeof app !== 'undefined' && app.graph) {
         }
     }, 100);
 }
+// =========================================================
+// Update controller fields based on connection
+// =========================================================
+
+function updateControllerFields() {
+    const controllers = app.graph._nodes.filter(n => n.comfyClass === "StackerModeController");
+
+    for (const controller of controllers) {
+        // Find which Stacker this controller is connected to
+        let connectedStackerId = "";
+        let connectedStacker = null;
+
+        // Check all stackers for a connection to this controller
+        const stackers = app.graph._nodes.filter(n => n.comfyClass === "RemoteStacker");
+        for (const stacker of stackers) {
+            const connectedController = getConnectedModeController(stacker);
+            if (connectedController === controller) {
+                connectedStacker = stacker;
+                connectedStackerId = String(stacker.id);
+                break;
+            }
+        }
+
+        // Update the hidden connected_stacker_id widget
+        const idWidget = controller.widgets?.find(w => w.name === "connected_stacker_id");
+        if (idWidget && idWidget.value !== connectedStackerId) {
+            idWidget.value = connectedStackerId;
+            if (idWidget.callback) idWidget.callback(connectedStackerId);
+        }
+
+        // Update visible display of connection info
+        const nicknameWidget = controller.widgets?.find(w => w.name === "nickname");
+        if (nicknameWidget && connectedStackerId) {
+            // Display connection status as placeholder or separate display
+            const currentDisplay = nicknameWidget.placeholder || "";
+            const expectedDisplay = connectedStackerId ? `Connected to Stacker #${connectedStackerId}` : "No connection";
+            if (currentDisplay !== expectedDisplay && !nicknameWidget.value) {
+                nicknameWidget.placeholder = expectedDisplay;
+                // Redraw node to show placeholder
+                if (controller.onResize) controller.onResize();
+                app.canvas.setDirty(true, true);
+            }
+        }
+
+        // Store the connection info in node properties for persistence
+        if (connectedStackerId) {
+            controller.properties._connected_stacker_id = connectedStackerId;
+            if (nicknameWidget && nicknameWidget.value) {
+                controller.properties._nickname = nicknameWidget.value;
+            }
+        } else {
+            controller.properties._connected_stacker_id = "";
+        }
+    }
+
+    setTimeout(updateControllerFields, 500);
+}
+
+// Start monitoring after app is ready
+setTimeout(updateControllerFields, 1000);
+
+
+// =========================================================
+// Auto-rename Parameter node when connected to controller
+// =========================================================
+
+function updateParameterNodeName(parameterNode, controllerNode) {
+    const nameWidget = parameterNode.widgets?.find(w => w.name === "name");
+    if (!nameWidget) return;
+
+    // Get controller's connection info
+    const stackerId = controllerNode.widgets?.find(w => w.name === "connected_stacker_id")?.value || "";
+    const nickname = controllerNode.widgets?.find(w => w.name === "nickname")?.value || "";
+
+    let newName = "mode";
+    if (stackerId && nickname) {
+        newName = `${nickname}_stacker_${stackerId}`;
+    } else if (stackerId) {
+        newName = `stacker_${stackerId}`;
+    } else if (nickname) {
+        newName = nickname;
+    }
+
+    // Update if changed
+    if (nameWidget.value !== newName) {
+        nameWidget.value = newName;
+        if (nameWidget.callback) {
+            nameWidget.callback(newName);
+        }
+        console.log(`[Parameter] Renamed to: ${newName}`);
+        app.canvas.setDirty(true, true);
+    }
+}
+
+function findConnectedParameterNodes() {
+    const controllers = app.graph._nodes.filter(n => n.comfyClass === "StackerModeController");
+
+    for (const controller of controllers) {
+        // Find all nodes connected to this controller's output
+        if (!controller.outputs) continue;
+
+        for (const output of controller.outputs) {
+            if (!output.links) continue;
+
+            for (const linkId of output.links) {
+                const link = app.graph.links[linkId];
+                if (link) {
+                    const targetNode = app.graph.getNodeById(link.target_id);
+                    if (targetNode && targetNode.comfyClass === "Parameter") {
+                        updateParameterNodeName(targetNode, controller);
+                    }
+                }
+            }
+        }
+    }
+
+    setTimeout(findConnectedParameterNodes, 500);
+}
+
+// Start after app ready
+setTimeout(findConnectedParameterNodes, 1000);

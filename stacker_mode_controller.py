@@ -7,20 +7,18 @@ class StackerModeController:
                 "nickname": ("STRING", {"default": "", "multiline": False, "placeholder": "Nickname for Stacker Node"}),
                 "connected_stacker_id": ("STRING", {"default": ""}),
             },
-            "hidden": {
-            },
         }
 
-    RETURN_TYPES = ("STACKER_MODE", "STRING")
-    RETURN_NAMES = ("mode_signal", "stacker_info")
+    RETURN_TYPES = ("STACKER_MODE",)
+    RETURN_NAMES = ("mode_signal",)
     FUNCTION = "get_mode"
     CATEGORY = "mute bypass by ID"
 
     def get_mode(self, mode, nickname, connected_stacker_id=""):
-        # Pass through the selected mode
-        # Generate the formatted string: 'SMKC' + connected_stacker_id + nickname
-        formatted_string = f"SMKC{connected_stacker_id}{nickname}"
-        return (mode, formatted_string)
+        # Store for JavaScript
+        self._connected_stacker_id = connected_stacker_id
+        self._nickname = nickname
+        return (mode,)  # Only return mode
 
 NODE_CLASS_MAPPINGS = {
     "StackerModeController": StackerModeController

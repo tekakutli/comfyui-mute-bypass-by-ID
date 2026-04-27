@@ -1527,12 +1527,11 @@ app.registerExtension({
 window._rcStackerApplyGlobal = _rcStackerApplyGlobal;
 
 // =========================================================
-// Stacker Mode Controller Bridge
+// 1. HELPERS & CORE SYNC LOGIC
 // =========================================================
 
 function getConnectedModeController(stackerNode) {
     if (!stackerNode.inputs) return null;
-
     for (const input of stackerNode.inputs) {
         if (input.name === "mode_signal" && input.link !== null) {
             const link = app.graph.links[input.link];
@@ -1556,12 +1555,14 @@ function updateControllerFromStacker(stackerNode) {
 
     if (modeWidget && modeWidget.value !== currentMode) {
         modeWidget.value = currentMode;
-        if (modeWidget.callback) {
-            modeWidget.callback(currentMode);
-        }
-        console.log(`[Stacker Bridge] Updated controller mode to ${currentMode}`);
+        if (modeWidget.callback) modeWidget.callback(currentMode);
+        console.log(`[Sync] Controller updated to ${currentMode}`);
     }
 }
+
+// =========================================================
+// 2. MONITOR STACKER-CONTROLLER CONNECTION (BIDIRECTIONAL)
+// =========================================================
 
 function monitorStackerControllerConnections() {
     const stackers = app.graph._nodes.filter(n => n.comfyClass === "RemoteStacker");
@@ -1570,14 +1571,11 @@ function monitorStackerControllerConnections() {
         const controller = getConnectedModeController(stacker);
 
         if (controller) {
-            // Get current mode from controller
             const modeWidget = controller.widgets?.find(w => w.name === "mode");
             if (modeWidget) {
-                // Check if controller mode changed externally (user clicked dropdown)
+                // Controller dropdown changed -> update Stacker
                 if (modeWidget._lastSentValue !== modeWidget.value) {
                     modeWidget._lastSentValue = modeWidget.value;
-
-                    // Apply to stacker
                     stacker.properties._rcStackerMode = modeWidget.value;
                     if (window._rcStackerApplyGlobal) {
                         window._rcStackerApplyGlobal(stacker);
@@ -1585,31 +1583,17 @@ function monitorStackerControllerConnections() {
                         _rcStackerApplyGlobal(stacker);
                     }
                     app.canvas.setDirty(true, true);
-                    console.log(`[Stacker Bridge] Applied mode ${modeWidget.value} from controller`);
+                    console.log(`[Sync] Stacker set to ${modeWidget.value}`);
                 }
             }
-
-            // Sync controller if stacker changed externally
             updateControllerFromStacker(stacker);
         }
     }
-
     setTimeout(monitorStackerControllerConnections, 200);
 }
 
-// Initialize after app is ready
-if (typeof app !== 'undefined' && app.graph) {
-    setTimeout(monitorStackerControllerConnections, 1000);
-} else {
-    const waitForApp = setInterval(() => {
-        if (typeof app !== 'undefined' && app.graph) {
-            clearInterval(waitForApp);
-            setTimeout(monitorStackerControllerConnections, 1000);
-        }
-    }, 100);
-}
 // =========================================================
-// Update controller fields based on connection
+// 3. UPDATE CONTROLLER FIELDS & RENAME ETN_PARAMETER
 // =========================================================
 
 function updateControllerFields() {
@@ -1618,114 +1602,105 @@ function updateControllerFields() {
     for (const controller of controllers) {
         // Find which Stacker this controller is connected to
         let connectedStackerId = "";
-        let connectedStacker = null;
-
-        // Check all stackers for a connection to this controller
         const stackers = app.graph._nodes.filter(n => n.comfyClass === "RemoteStacker");
         for (const stacker of stackers) {
             const connectedController = getConnectedModeController(stacker);
             if (connectedController === controller) {
-                connectedStacker = stacker;
                 connectedStackerId = String(stacker.id);
                 break;
             }
         }
 
-        // Update the hidden connected_stacker_id widget
+        // Update hidden ID widget
         const idWidget = controller.widgets?.find(w => w.name === "connected_stacker_id");
         if (idWidget && idWidget.value !== connectedStackerId) {
             idWidget.value = connectedStackerId;
             if (idWidget.callback) idWidget.callback(connectedStackerId);
+            app.canvas.setDirty(true, true);
         }
 
-        // Update visible display of connection info
         const nicknameWidget = controller.widgets?.find(w => w.name === "nickname");
+        const nickname = nicknameWidget?.value || "";
+
+        // Update connected ETN_Parameter node's name
+        if (controller.inputs) {
+            for (const input of controller.inputs) {
+                if (input.name === "mode" && input.link !== null) {
+                    const link = app.graph.links[input.link];
+                    if (link) {
+                        const sourceNode = app.graph.getNodeById(link.origin_id);
+                        if (sourceNode && sourceNode.comfyClass === "ETN_Parameter") {
+                            const nameWidget = sourceNode.widgets?.find(w => w.name === "name");
+                            if (nameWidget) {
+                                let newName = "mode";
+                                if (connectedStackerId && nickname) newName = `${nickname}_stacker_${connectedStackerId}`;
+                                else if (connectedStackerId) newName = `stacker_${connectedStackerId}`;
+                                else if (nickname) newName = nickname;
+
+                                if (nameWidget.value !== newName) {
+                                    // Change the value
+                                    nameWidget.value = newName;
+                                    if (nameWidget.callback) nameWidget.callback(newName);
+
+                                    // --- KRITA SYNC: trigger graphChanged event ---
+                                    if (app.api && app.api.dispatchEvent) {
+                                        const graphChangedEvent = new CustomEvent('graphChanged');
+                                        app.api.dispatchEvent(graphChangedEvent);
+                                        console.log(`[Krita] Synced ${sourceNode.id} -> ${newName}`);
+                                    }
+
+                                    // Force UI refresh
+                                    if (sourceNode.onResize) sourceNode.onResize();
+                                    app.canvas.setDirty(true, true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Update placeholder text
         if (nicknameWidget && connectedStackerId) {
-            // Display connection status as placeholder or separate display
-            const currentDisplay = nicknameWidget.placeholder || "";
-            const expectedDisplay = connectedStackerId ? `Connected to Stacker #${connectedStackerId}` : "No connection";
-            if (currentDisplay !== expectedDisplay && !nicknameWidget.value) {
+            const expectedDisplay = `Connected to Stacker #${connectedStackerId}`;
+            if (nicknameWidget.placeholder !== expectedDisplay && !nickname) {
                 nicknameWidget.placeholder = expectedDisplay;
-                // Redraw node to show placeholder
                 if (controller.onResize) controller.onResize();
                 app.canvas.setDirty(true, true);
             }
         }
 
-        // Store the connection info in node properties for persistence
+        // Persist data
         if (connectedStackerId) {
             controller.properties._connected_stacker_id = connectedStackerId;
-            if (nicknameWidget && nicknameWidget.value) {
-                controller.properties._nickname = nicknameWidget.value;
-            }
+            if (nickname) controller.properties._nickname = nickname;
         } else {
             controller.properties._connected_stacker_id = "";
         }
     }
-
     setTimeout(updateControllerFields, 500);
 }
 
-// Start monitoring after app is ready
-setTimeout(updateControllerFields, 1000);
-
-
 // =========================================================
-// Auto-rename Parameter node when connected to controller
+// 4. INITIALIZATION
 // =========================================================
 
-function updateParameterNodeName(parameterNode, controllerNode) {
-    const nameWidget = parameterNode.widgets?.find(w => w.name === "name");
-    if (!nameWidget) return;
-
-    // Get controller's connection info
-    const stackerId = controllerNode.widgets?.find(w => w.name === "connected_stacker_id")?.value || "";
-    const nickname = controllerNode.widgets?.find(w => w.name === "nickname")?.value || "";
-
-    let newName = "mode";
-    if (stackerId && nickname) {
-        newName = `${nickname}_stacker_${stackerId}`;
-    } else if (stackerId) {
-        newName = `stacker_${stackerId}`;
-    } else if (nickname) {
-        newName = nickname;
-    }
-
-    // Update if changed
-    if (nameWidget.value !== newName) {
-        nameWidget.value = newName;
-        if (nameWidget.callback) {
-            nameWidget.callback(newName);
-        }
-        console.log(`[Parameter] Renamed to: ${newName}`);
-        app.canvas.setDirty(true, true);
+function init() {
+    if (typeof app !== 'undefined' && app.graph) {
+        monitorStackerControllerConnections();
+        updateControllerFields();
+        console.log("[Stacker Bridge] Active");
+    } else {
+        setTimeout(init, 100);
     }
 }
 
-function findConnectedParameterNodes() {
-    const controllers = app.graph._nodes.filter(n => n.comfyClass === "StackerModeController");
+init();
 
-    for (const controller of controllers) {
-        // Find all nodes connected to this controller's output
-        if (!controller.outputs) continue;
 
-        for (const output of controller.outputs) {
-            if (!output.links) continue;
 
-            for (const linkId of output.links) {
-                const link = app.graph.links[linkId];
-                if (link) {
-                    const targetNode = app.graph.getNodeById(link.target_id);
-                    if (targetNode && targetNode.comfyClass === "Parameter") {
-                        updateParameterNodeName(targetNode, controller);
-                    }
-                }
-            }
-        }
-    }
 
-    setTimeout(findConnectedParameterNodes, 500);
-}
 
-// Start after app ready
-setTimeout(findConnectedParameterNodes, 1000);
+
+
+

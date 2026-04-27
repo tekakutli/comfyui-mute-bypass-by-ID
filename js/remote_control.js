@@ -1530,6 +1530,9 @@ window._rcStackerApplyGlobal = _rcStackerApplyGlobal;
 // PURE EVENT-DRIVEN STACKER CONTROLLER (NO POLLING)
 // =========================================================
 
+// Global flag to prevent connection processing during sync
+let _isSyncingGlobal = false;
+
 // Helper: find connected Mode Controller for a Stacker
 function getConnectedModeController(stackerNode) {
     if (!stackerNode.inputs) return null;
@@ -1568,125 +1571,114 @@ function injectStackerTargetMode(stackerNode, parameterNode) {
 
     const defaultWidget = parameterNode?.widgets?.find(w => w.name === "default");
 
-    // Inject the target mode variable into the Stacker node
-    // Initial value: read from Parameter's current default, or "mute" as fallback
-    stackerNode._targetDefaultMode = defaultWidget ? defaultWidget.value : "mute";
+    // Inject the user's preferred default mode (separate from sync)
+    stackerNode._userPreferredDefault = defaultWidget ? defaultWidget.value : "mute";
     stackerNode._hasTargetMode = true;
-    console.log(`[Stacker] Injected _targetDefaultMode = "${stackerNode._targetDefaultMode}"`);
+    console.log(`[Stacker] Injected _userPreferredDefault = "${stackerNode._userPreferredDefault}"`);
 
-    // Method: Update the target mode from Parameter's default
-    stackerNode.updateTargetMode = function() {
+    // Method: Update user preferred default from Parameter's default
+    stackerNode.updateUserPreferredDefault = function() {
         const newValue = parameterNode?.widgets?.find(w => w.name === "default")?.value;
-        if (newValue !== undefined && this._targetDefaultMode !== newValue) {
-            this._targetDefaultMode = newValue;
-            console.log(`[Stacker] _targetDefaultMode updated to "${newValue}" (from Parameter node)`);
+        if (newValue !== undefined && this._userPreferredDefault !== newValue) {
+            this._userPreferredDefault = newValue;
+            console.log(`[Stacker] _userPreferredDefault updated to "${newValue}" (from Parameter node manual change)`);
         }
     };
 
-    // Method: Sync the temporary mode to Krita, then restore/apply the stored target mode
+    // Method: Sync temporary mode to Krita, then restore user's preferred default
     stackerNode.syncParameterToKrita = function(tempMode) {
         if (!parameterNode) return false;
+        if (_isSyncingGlobal) {
+            console.log(`[Stacker] Sync already in progress, skipping`);
+            return false;
+        }
 
         const defaultWidget = parameterNode.widgets?.find(w => w.name === "default");
         const nameWidget = parameterNode.widgets?.find(w => w.name === "name");
         if (!defaultWidget || !nameWidget) return false;
 
-        const targetMode = this._targetDefaultMode || "mute";
+        // Set global sync flag to block connection processing
+        _isSyncingGlobal = true;
+
+        // Capture current values
+        const userPreferred = this._userPreferredDefault || "mute";
         const originalName = nameWidget.value;
         const zeroWidthSpace = "\u200B";
+        const originalCallback = defaultWidget.callback;
 
-        console.log(`[Stacker] Phase 1: temporarily set default to "${tempMode}" for Krita sync`);
-        console.log(`[Stacker] Phase 2: final default will restore to "${targetMode}"`);
+        console.log(`[Stacker] Phase 1: set default to "${tempMode}" for Krita sync`);
+        console.log(`[Stacker] Phase 2: restore default to user preferred "${userPreferred}"`);
 
-        // Store pending sync data on the parameter node
-        parameterNode._pendingTempMode = tempMode;
-        parameterNode._pendingTargetMode = targetMode;
-        parameterNode._pendingOriginalName = originalName;
-
-        // If a sync is already scheduled, only update the pending modes
-        if (parameterNode._syncScheduled) {
-            console.log(`[Krita] Sync already scheduled, updating pending modes`);
-            return true;
+        // Clear any pending timers
+        if (parameterNode._kritaSyncTimer) {
+            clearTimeout(parameterNode._kritaSyncTimer);
+            clearTimeout(parameterNode._kritaSyncTimer2);
         }
 
-        // Schedule the sync to run in the next animation frame
-        parameterNode._syncScheduled = true;
-        requestAnimationFrame(() => {
-            const finalTempMode = parameterNode._pendingTempMode;
-            const finalTargetMode = parameterNode._pendingTargetMode;
-            const capturedOriginalName = parameterNode._pendingOriginalName;
+        const originalResize = parameterNode.onResize;
+        parameterNode.onResize = null;
 
-            console.log(`[Krita] Executing sync: temp="${finalTempMode}" target="${finalTargetMode}"`);
+        // Phase 1: Set default to temp mode (Krita sees this)
+        // Temporarily disable callback during this change
+        defaultWidget.callback = null;
+        defaultWidget.value = tempMode;
+        defaultWidget.callback = originalCallback;
+        if (defaultWidget.callback) defaultWidget.callback(tempMode);
 
-            delete parameterNode._pendingTempMode;
-            delete parameterNode._pendingTargetMode;
-            delete parameterNode._pendingOriginalName;
-            delete parameterNode._syncScheduled;
+        // Toggle name to trigger Krita reload
+        nameWidget.value = originalName + zeroWidthSpace;
+        if (nameWidget.callback) nameWidget.callback(nameWidget.value);
 
-            // Cancel any pending timers
-            if (parameterNode._kritaSyncTimer) {
-                clearTimeout(parameterNode._kritaSyncTimer);
-                clearTimeout(parameterNode._kritaSyncTimer2);
-                console.log(`[Krita] Cancelled previous timers`);
-            }
+        if (app.api && app.api.dispatchEvent) {
+            app.api.dispatchEvent(new CustomEvent('graphChanged'));
+        }
 
-            // Store original resize
-            const originalResize = parameterNode.onResize;
-            parameterNode.onResize = null;
+        // Phase 2: Restore name and set default to user preferred
+        parameterNode._kritaSyncTimer = setTimeout(() => {
+            console.log(`[Krita] Restoring name to "${originalName}"`);
+            nameWidget.value = originalName;
+            if (nameWidget.callback) nameWidget.callback(originalName);
 
-            // Phase 1: Set default to the temporary mode (new Stacker mode)
-            defaultWidget.value = finalTempMode;
-            if (defaultWidget.callback) defaultWidget.callback(finalTempMode);
-
-            // Toggle name to trigger Krita reload
-            nameWidget.value = capturedOriginalName + zeroWidthSpace;
-            if (nameWidget.callback) nameWidget.callback(nameWidget.value);
-
-            // Force graph change
             if (app.api && app.api.dispatchEvent) {
                 app.api.dispatchEvent(new CustomEvent('graphChanged'));
             }
 
-            // Restore name after delay
-            parameterNode._kritaSyncTimer = setTimeout(() => {
-                console.log(`[Krita] Restoring name to "${capturedOriginalName}"`);
-                nameWidget.value = capturedOriginalName;
-                if (nameWidget.callback) nameWidget.callback(capturedOriginalName);
+            // Restore to user's preferred default
+            console.log(`[Krita] Restoring default to user preferred: "${userPreferred}"`);
+            defaultWidget.callback = null;
+            defaultWidget.value = userPreferred;
+            defaultWidget.callback = originalCallback;
+            if (defaultWidget.callback) defaultWidget.callback(userPreferred);
 
-                if (app.api && app.api.dispatchEvent) {
-                    app.api.dispatchEvent(new CustomEvent('graphChanged'));
-                }
+            parameterNode.onResize = originalResize;
+            if (parameterNode.onResize) parameterNode.onResize();
+            app.canvas.setDirty(true, true);
 
-                // Phase 2: Set default to the stored target mode
-                console.log(`[Krita] Restoring default to target mode: "${finalTargetMode}"`);
-                defaultWidget.value = finalTargetMode;
-                if (defaultWidget.callback) defaultWidget.callback(finalTargetMode);
+            console.log(`[Krita] Sync complete, default restored to "${userPreferred}"`);
 
-                // Restore resize
-                parameterNode.onResize = originalResize;
-                if (parameterNode.onResize) parameterNode.onResize();
-                app.canvas.setDirty(true, true);
+            // Clear sync flag AFTER all changes are done
+            _isSyncingGlobal = false;
 
-                console.log(`[Krita] Sync complete, default is now "${finalTargetMode}"`);
-
-                delete parameterNode._kritaSyncTimer;
-                delete parameterNode._kritaSyncTimer2;
-            }, 100);
-        });
+            delete parameterNode._kritaSyncTimer;
+            delete parameterNode._kritaSyncTimer2;
+        }, 100);
 
         return true;
     };
 
-    // Watch for manual changes to Parameter's default (update Stacker's variable)
+    // Watch for manual changes to Parameter's default (update Stacker's user preference)
     if (defaultWidget) {
         const originalDefaultCallback = defaultWidget.callback;
         defaultWidget.callback = function(value) {
+            // Call original callback
             if (originalDefaultCallback) originalDefaultCallback(value);
-            if (stackerNode && stackerNode.updateTargetMode) {
-                stackerNode.updateTargetMode();
+
+            // Only update the user preference if we're NOT in a sync
+            if (!_isSyncingGlobal && stackerNode && stackerNode.updateUserPreferredDefault) {
+                stackerNode.updateUserPreferredDefault();
             }
         };
-        console.log(`[Stacker] Watching Parameter default changes`);
+        console.log(`[Stacker] Watching Parameter default changes (with sync flag protection)`);
     }
 }
 
@@ -1833,13 +1825,19 @@ function injectParameterSetName(parameterNode) {
 // =========================================================
 
 function cleanupConnections() {
+    // Skip cleanup if we're in a sync (prevents race condition)
+    if (_isSyncingGlobal) {
+        console.log("[Inject] Skipping cleanup (sync in progress)");
+        return;
+    }
+
     // Reset all injected flags to force re-injection on next connection
     const stackers = app.graph._nodes.filter(n => n.comfyClass === "RemoteStacker");
     for (const stacker of stackers) {
         delete stacker._hasListener;
         delete stacker._connectedController;
         delete stacker._hasTargetMode;
-        delete stacker._targetDefaultMode;
+        delete stacker._userPreferredDefault;
         if (stacker._originalOnMouseDown) {
             stacker.onMouseDown = stacker._originalOnMouseDown;
             delete stacker._originalOnMouseDown;
@@ -1882,6 +1880,10 @@ let isProcessingConnection = false;
 
 function processAllConnections() {
     if (isProcessingConnection) return;
+    if (_isSyncingGlobal) {
+        console.log("[Inject] Skipping connection processing (sync in progress)");
+        return;
+    }
     isProcessingConnection = true;
 
     try {
@@ -1938,8 +1940,8 @@ function processAllConnections() {
             injectControllerListener(controller, stacker, parameterNode);
 
             // Re-read the target mode from Parameter node after injection
-            if (stacker && stacker.updateTargetMode) {
-                stacker.updateTargetMode();
+            if (stacker && stacker.updateUserPreferredDefault) {
+                stacker.updateUserPreferredDefault();
             }
 
             // Initial sync: update parameter name based on current nickname and stacker ID

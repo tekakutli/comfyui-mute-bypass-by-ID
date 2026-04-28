@@ -1587,6 +1587,16 @@ function injectStackerTargetMode(stackerNode, parameterNode) {
 
     // Method: Sync temporary mode to Krita, then restore user's preferred default
     stackerNode.syncParameterToKrita = function(tempMode) {
+        // Prevent re-sync of same mode within 500ms
+        if (this._lastSyncedMode === tempMode && Date.now() - (this._lastSyncTime || 0) < 500) {
+            console.log(`[Stacker] Skipping duplicate sync for mode "${tempMode}"`);
+            return false;
+        }
+
+        this._lastSyncedMode = tempMode;
+        this._lastSyncTime = Date.now();
+
+        
         if (!parameterNode) return false;
         if (_isSyncingGlobal) {
             console.log(`[Stacker] Sync already in progress, skipping`);
@@ -1597,6 +1607,21 @@ function injectStackerTargetMode(stackerNode, parameterNode) {
         const nameWidget = parameterNode.widgets?.find(w => w.name === "name");
         if (!defaultWidget || !nameWidget) return false;
 
+
+        // At the start of syncParameterToKrita, BEFORE setting _isSyncingGlobal = true
+        const originalChangeTracker = window.changeTracker;
+        if (window.changeTracker) {
+            window.changeTracker = null;
+            console.log(`[Stacker] Temporarily disabled changeTracker`);
+        }
+
+        // At the end of syncParameterToKrita, after _isSyncingGlobal = false, restore it
+        if (originalChangeTracker && !window.changeTracker) {
+            window.changeTracker = originalChangeTracker;
+            console.log(`[Stacker] Restored changeTracker`);
+        }
+
+        
         // Set global sync flag to block connection processing
         _isSyncingGlobal = true;
 
@@ -1754,7 +1779,8 @@ function injectControllerListener(controllerNode, stackerNode, parameterNode) {
         nicknameWidget.callback = function(value) {
             if (originalCallback) originalCallback(value);
 
-            if (parameterNode && parameterNode.setName) {
+            // ONLY update name if NOT in a sync
+            if (!_isSyncingGlobal && parameterNode && parameterNode.setName) {
                 const stackerId = stackerNode ? String(stackerNode.id) : "";
                 let newName = "mode";
                 if (stackerId && value) newName = `${value}_stacker_${stackerId}`;
@@ -1776,8 +1802,8 @@ function injectControllerListener(controllerNode, stackerNode, parameterNode) {
             console.log(`[Event] Stacker -> Controller ${controllerNode.id} mode = ${mode}`);
         }
 
-        // Also sync via Stacker's method
-        if (parameterNode && stackerNode && stackerNode.syncParameterToKrita) {
+        // Also sync via Stacker's method (already called earlier, so skip if in sync)
+        if (!_isSyncingGlobal && parameterNode && stackerNode && stackerNode.syncParameterToKrita) {
             stackerNode.syncParameterToKrita(mode);
         }
     };
@@ -1956,50 +1982,52 @@ function processAllConnections() {
 // =========================================================
 
 function initEventDrivenSystem() {
-    // Queue workflow publishes during sync - keep FIRST request only
-    if (app.api && !window._kritaPublishQueue) {
-        const originalFetch = app.api.fetchApi;
-        let queuedPublish = null;
-        let publishTimer = null;
+    // Hijack the publishWorkflow function directly with delay
+    let originalPublishWorkflow = null;
+    let publishDebounceTimer = null;
 
-        app.api.fetchApi = function(url, options) {
-            if (url === "/api/etn/workflow/publish") {
-                // If we're in a sync, store the FIRST request only
-                if (_isSyncingGlobal) {
-                    if (!queuedPublish) {
-                        console.log(`[Queue] Storing first workflow publish (will execute after sync)`);
-                        queuedPublish = { url, options };
-                    } else {
-                        console.log(`[Queue] Ignoring subsequent publish (keeping first)`);
-                    }
+    // Find and store the original publishWorkflow function
+    if (window.publishWorkflow) {
+        originalPublishWorkflow = window.publishWorkflow;
+    } else {
+        const kritaOutputNodes = app.graph._nodes.filter(n => n.comfyClass === "ETN_KritaOutput");
+        if (kritaOutputNodes.length > 0 && kritaOutputNodes[0].publishWorkflow) {
+            originalPublishWorkflow = kritaOutputNodes[0].publishWorkflow;
+        }
+    }
 
-                    // Clear any existing timer
-                    if (publishTimer) clearTimeout(publishTimer);
-                    // Set timer to execute after sync completes
-                    publishTimer = setTimeout(() => {
-                        if (queuedPublish && !_isSyncingGlobal) {
-                            console.log(`[Queue] Executing queued publish after sync`);
-                            originalFetch.call(this, queuedPublish.url, queuedPublish.options);
-                            queuedPublish = null;
-                            publishTimer = null;
-                        }
-                    }, 150);
-                    return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
-                }
+    // Create a wrapper that delays and coalesces publishes
+    if (!window._hijackedPublish) {
+        window._hijackedPublish = true;
 
-                // Not in sync, execute immediately
-                return originalFetch.apply(this, arguments);
+        let pendingPublish = false;
+
+        window.publishWorkflow = function(e) {
+            if (_isSyncingGlobal) {
+                console.log(`[Hijacked] publishWorkflow blocked during sync`);
+                return;
             }
-            return originalFetch.apply(this, arguments);
+
+            // Debounce: clear previous and set new
+            if (publishDebounceTimer) {
+                clearTimeout(publishDebounceTimer);
+            }
+
+            publishDebounceTimer = setTimeout(() => {
+                console.log(`[Publish] Executing after debounce`);
+                if (originalPublishWorkflow) {
+                    originalPublishWorkflow.call(this, e);
+                }
+                publishDebounceTimer = null;
+            }, 50);
         };
-        window._kritaPublishQueue = true;
-        console.log("[Stacker Bridge] Krita publish queue installed (keeps first request)");
+        console.log("[Stacker Bridge] publishWorkflow hijacked with 50ms debounce");
     }
 
     // Process existing connections
     processAllConnections();
 
-    // Listen for graph changes (connections, node additions)
+    // Listen for graph changes
     if (app.graph && app.graph.change) {
         const originalChange = app.graph.change;
         app.graph.change = function() {
@@ -2010,7 +2038,6 @@ function initEventDrivenSystem() {
         };
     }
 
-    // Also listen for node additions
     if (app.graph && app.graph.on) {
         app.graph.on("nodeAdded", () => {
             clearTimeout(window._connectionDebounce);
@@ -2018,12 +2045,11 @@ function initEventDrivenSystem() {
         });
     }
 
-    // Listen for page reload/rehydration
     window.addEventListener('load', () => {
         setTimeout(processAllConnections, 500);
     });
 
-    console.log("[Stacker Bridge] Pure event-driven system active (no polling)");
+    console.log("[Stacker Bridge] Active with publish hijacking + debounce");
 }
 
 // =========================================================

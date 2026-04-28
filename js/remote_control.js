@@ -1605,9 +1605,10 @@ function injectStackerTargetMode(stackerNode, parameterNode) {
         const originalName = nameWidget.value;
         const zeroWidthSpace = "\u200B";
         const originalCallback = defaultWidget.callback;
+        const originalOnResize = parameterNode.onResize;
 
         console.log(`[Stacker] Phase 1: set default to "${tempMode}" for Krita sync`);
-        console.log(`[Stacker] Phase 2: restore default to user preferred "${userPreferred}"`);
+        console.log(`[Stacker] Phase 2: restore default to user preferred "${userPreferred}" (silently, no event)`);
 
         // Clear any pending timers
         if (parameterNode._kritaSyncTimer) {
@@ -1615,11 +1616,10 @@ function injectStackerTargetMode(stackerNode, parameterNode) {
             clearTimeout(parameterNode._kritaSyncTimer2);
         }
 
-        const originalResize = parameterNode.onResize;
+        // DISABLE onResize completely during sync
         parameterNode.onResize = null;
 
         // Phase 1: Set default to temp mode (Krita sees this)
-        // Temporarily disable callback during this change
         defaultWidget.callback = null;
         defaultWidget.value = tempMode;
         defaultWidget.callback = originalCallback;
@@ -1633,28 +1633,23 @@ function injectStackerTargetMode(stackerNode, parameterNode) {
             app.api.dispatchEvent(new CustomEvent('graphChanged'));
         }
 
-        // Phase 2: Restore name and set default to user preferred
+        // Phase 2: Restore name and set default to user preferred WITHOUT triggering events
         parameterNode._kritaSyncTimer = setTimeout(() => {
-            console.log(`[Krita] Restoring name to "${originalName}"`);
+            console.log(`[Krita] Restoring name to "${originalName}" (silently)`);
+
+            // SILENT restore - update name without calling callback
             nameWidget.value = originalName;
-            if (nameWidget.callback) nameWidget.callback(originalName);
 
-            if (app.api && app.api.dispatchEvent) {
-                app.api.dispatchEvent(new CustomEvent('graphChanged'));
-            }
-
-            // Restore to user's preferred default
-            console.log(`[Krita] Restoring default to user preferred: "${userPreferred}"`);
+            // SILENT restore - update default without calling callback
+            console.log(`[Krita] Restoring default to user preferred: "${userPreferred}" (silently)`);
             defaultWidget.callback = null;
             defaultWidget.value = userPreferred;
             defaultWidget.callback = originalCallback;
-            if (defaultWidget.callback) defaultWidget.callback(userPreferred);
 
-            parameterNode.onResize = originalResize;
-            if (parameterNode.onResize) parameterNode.onResize();
-            app.canvas.setDirty(true, true);
+            // Leave onResize disabled (permanently for Parameter node)
+            // Do NOT call onResize or setDirty
 
-            console.log(`[Krita] Sync complete, default restored to "${userPreferred}"`);
+            console.log(`[Krita] Sync complete, default restored silently to "${userPreferred}"`);
 
             // Clear sync flag AFTER all changes are done
             _isSyncingGlobal = false;
@@ -1798,6 +1793,12 @@ function injectControllerListener(controllerNode, stackerNode, parameterNode) {
 function injectParameterSetName(parameterNode) {
     if (parameterNode._hasSetName) return;
 
+    // PERMANENTLY disable onResize to prevent extra graphChanged events
+    if (parameterNode.onResize) {
+        console.log(`[Inject] Permanently disabling onResize for Parameter ${parameterNode.id}`);
+        parameterNode.onResize = null;
+    }
+
     parameterNode.setName = function(newName, triggerSync = true) {
         const nameWidget = this.widgets?.find(w => w.name === "name");
         if (!nameWidget) return false;
@@ -1810,14 +1811,13 @@ function injectParameterSetName(parameterNode) {
                 app.api.dispatchEvent(new CustomEvent('graphChanged'));
             }
 
-            if (this.onResize) this.onResize();
             app.canvas.setDirty(true, true);
         }
         return true;
     };
 
     parameterNode._hasSetName = true;
-    console.log(`[Inject] Parameter ${parameterNode.id} -> setName() added`);
+    console.log(`[Inject] Parameter ${parameterNode.id} -> setName() added, onResize disabled`);
 }
 
 // =========================================================
@@ -1861,11 +1861,6 @@ function cleanupConnections() {
         if (param._kritaSyncTimer2) {
             clearTimeout(param._kritaSyncTimer2);
             delete param._kritaSyncTimer2;
-        }
-        // Restore original resize if we changed it
-        if (param._originalOnResize) {
-            param.onResize = param._originalOnResize;
-            delete param._originalOnResize;
         }
     }
 
@@ -1961,6 +1956,46 @@ function processAllConnections() {
 // =========================================================
 
 function initEventDrivenSystem() {
+    // Queue workflow publishes during sync - keep FIRST request only
+    if (app.api && !window._kritaPublishQueue) {
+        const originalFetch = app.api.fetchApi;
+        let queuedPublish = null;
+        let publishTimer = null;
+
+        app.api.fetchApi = function(url, options) {
+            if (url === "/api/etn/workflow/publish") {
+                // If we're in a sync, store the FIRST request only
+                if (_isSyncingGlobal) {
+                    if (!queuedPublish) {
+                        console.log(`[Queue] Storing first workflow publish (will execute after sync)`);
+                        queuedPublish = { url, options };
+                    } else {
+                        console.log(`[Queue] Ignoring subsequent publish (keeping first)`);
+                    }
+
+                    // Clear any existing timer
+                    if (publishTimer) clearTimeout(publishTimer);
+                    // Set timer to execute after sync completes
+                    publishTimer = setTimeout(() => {
+                        if (queuedPublish && !_isSyncingGlobal) {
+                            console.log(`[Queue] Executing queued publish after sync`);
+                            originalFetch.call(this, queuedPublish.url, queuedPublish.options);
+                            queuedPublish = null;
+                            publishTimer = null;
+                        }
+                    }, 150);
+                    return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+                }
+
+                // Not in sync, execute immediately
+                return originalFetch.apply(this, arguments);
+            }
+            return originalFetch.apply(this, arguments);
+        };
+        window._kritaPublishQueue = true;
+        console.log("[Stacker Bridge] Krita publish queue installed (keeps first request)");
+    }
+
     // Process existing connections
     processAllConnections();
 

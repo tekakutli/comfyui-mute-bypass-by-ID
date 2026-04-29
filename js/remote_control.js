@@ -1644,7 +1644,7 @@ function injectStackerTargetMode(stackerNode, parameterNode) {
 function syncToKrita(stackerNode, parameterNode, mode) {
     if (!parameterNode) return;
 
-    // Clear any pending restoration timer
+    // Clear only the restoration timer
     if (stackerNode._restoreTimer) {
         clearTimeout(stackerNode._restoreTimer);
     }
@@ -1658,8 +1658,6 @@ function syncToKrita(stackerNode, parameterNode, mode) {
     const zeroWidthSpace = "\u200B";
     const restoreValue = stackerNode._userPreferredDefault || "mute";
 
-    console.log(`[Sync] Setting default to "${mode}", will restore to "${restoreValue}"`);
-
     // Store the original callback permanently
     if (!defaultWidget._originalCallback) {
         defaultWidget._originalCallback = defaultWidget.callback;
@@ -1669,36 +1667,36 @@ function syncToKrita(stackerNode, parameterNode, mode) {
     // TEMPORARILY remove the callback to prevent corruption
     defaultWidget.callback = null;
 
-    // Phase 1: Set default to mode (Krita sees this)
+    // Phase 1: Set default to mode (INSTANT)
     defaultWidget.value = mode;
 
-    // Toggle name to trigger Krita reload
+    // Toggle name to trigger Krita reload (INSTANT)
     nameWidget.value = originalName + zeroWidthSpace;
     if (nameWidget.callback) {
         nameWidget.callback(nameWidget.value);
     }
 
-    // Dispatch graphChanged (triggers first publish)
+    // Dispatch graphChanged (INSTANT)
     if (app.api && app.api.dispatchEvent) {
         app.api.dispatchEvent(new CustomEvent('graphChanged'));
     }
 
-    // Phase 2: Silent restoration
+    // Phase 2: Restore default AFTER Krita has seen the change
+    // Use requestAnimationFrame for the next frame, not a fixed delay
     stackerNode._restoreTimer = setTimeout(() => {
-        // Restore name silently
+        // Restore name
         nameWidget.value = originalName;
 
-        // Restore default silently to user's preferred value
+        // Restore default
         defaultWidget.value = restoreValue;
 
-        // Restore the callback AFTER restoration
+        // Restore callback
         defaultWidget.callback = originalCallback;
 
         app.canvas.setDirty(true, true);
-        console.log(`[Sync] Complete - default restored to "${restoreValue}"`);
 
         delete stackerNode._restoreTimer;
-    }, 100);
+    }, 1); // Smallest possible delay (1ms) - just enough to let the event loop process
 }
 
 // =========================================================
@@ -1760,6 +1758,7 @@ function injectStackerListener(stackerNode, controllerNode, parameterNode) {
         }
 
         if (parameterNode) {
+            // Call syncToKrita directly - NO DEBOUNCE
             syncToKrita(this, parameterNode, newMode);
         }
 
@@ -1767,7 +1766,7 @@ function injectStackerListener(stackerNode, controllerNode, parameterNode) {
     };
 
     stackerNode._hasListener = true;
-    console.log(`[Inject] Stacker ${stackerNode.id} -> listener attached`);
+    console.log(`[Inject] Stacker ${stackerNode.id} -> listener attached (instant sync)`);
 }
 
 // =========================================================

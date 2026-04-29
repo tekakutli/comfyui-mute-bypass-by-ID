@@ -1470,10 +1470,48 @@ app.registerExtension({
 });
 
 // =========================================================
-// Stacker HTTP API SSE
+// Stacker HTTP API SSE (WITH KRITA SYNC & SAFETY CHECKS)
 // =========================================================
 (function() {
     let eventSource = null;
+
+    // Helper to safely get connected controller
+    function safeGetConnectedModeController(stackerNode) {
+        if (typeof getConnectedModeController !== 'undefined') {
+            return getConnectedModeController(stackerNode);
+        }
+        // Fallback implementation if function not available yet
+        if (!stackerNode.inputs) return null;
+        for (const input of stackerNode.inputs) {
+            if (input.name === "mode_signal" && input.link !== null) {
+                const link = app.graph.links[input.link];
+                if (link) {
+                    const sourceNode = app.graph.getNodeById(link.origin_id);
+                    if (sourceNode && sourceNode.comfyClass === "StackerModeController") {
+                        return sourceNode;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    // Helper to safely get connected parameter node
+    function safeGetConnectedParameter(controllerNode) {
+        if (!controllerNode || !controllerNode.inputs) return null;
+        for (const input of controllerNode.inputs) {
+            if (input.name === "mode" && input.link !== null) {
+                const link = app.graph.links[input.link];
+                if (link) {
+                    const sourceNode = app.graph.getNodeById(link.origin_id);
+                    if (sourceNode && sourceNode.comfyClass === "ETN_Parameter") {
+                        return sourceNode;
+                    }
+                }
+            }
+        }
+        return null;
+    }
 
     function connectSSE() {
         if (eventSource) {
@@ -1488,13 +1526,36 @@ app.registerExtension({
                 const stacker = app.graph._nodes.find(n =>
                     n.comfyClass === "RemoteStacker" && n.id === data.node_id
                 );
+
                 if (stacker && data.mode) {
                     console.log(`[Stacker SSE] Applying mode ${data.mode} to node ${data.node_id}`);
+
+                    // Update the stacker's mode
                     stacker.properties._rcStackerMode = data.mode;
+
+                    // Apply the mode globally
                     if (window._rcStackerApplyGlobal) {
                         window._rcStackerApplyGlobal(stacker);
                     }
                     app.canvas.setDirty(true, true);
+
+                    // Find connected controller and parameter, then sync to Krita
+                    const controller = safeGetConnectedModeController(stacker);
+                    if (controller) {
+                        const parameterNode = safeGetConnectedParameter(controller);
+                        if (parameterNode && typeof syncToKrita !== 'undefined') {
+                            console.log(`[Stacker SSE] Syncing to Krita with mode ${data.mode}`);
+                            syncToKrita(stacker, parameterNode, data.mode);
+                        } else if (parameterNode) {
+                            console.log(`[Stacker SSE] syncToKrita not yet defined, will retry`);
+                            // Retry after a short delay
+                            setTimeout(() => {
+                                if (typeof syncToKrita !== 'undefined') {
+                                    syncToKrita(stacker, parameterNode, data.mode);
+                                }
+                            }, 100);
+                        }
+                    }
                 }
             } catch(e) {
                 console.error("[Stacker SSE] Error:", e);
@@ -1503,7 +1564,9 @@ app.registerExtension({
 
         eventSource.onerror = function() {
             console.warn("[Stacker SSE] Connection lost, reconnecting in 2s...");
-            eventSource.close();
+            if (eventSource) {
+                eventSource.close();
+            }
             eventSource = null;
             setTimeout(connectSSE, 2000);
         };
@@ -1751,6 +1814,7 @@ function injectControllerListener(controllerNode, stackerNode, parameterNode) {
         const originalCallback = nicknameWidget.callback;
         nicknameWidget.callback = function(value) {
             if (originalCallback) originalCallback(value);
+
             if (parameterNode && parameterNode.setName) {
                 const stackerId = stackerNode ? String(stackerNode.id) : "";
                 let newName = stackerId && value ? `${value}_stacker_${stackerId}` : (stackerId ? `stacker_${stackerId}` : (value || "mode"));
@@ -1759,6 +1823,13 @@ function injectControllerListener(controllerNode, stackerNode, parameterNode) {
                     nameWidget.value = newName;
                     if (nameWidget.callback) nameWidget.callback(newName);
                     app.canvas.setDirty(true, true);
+
+                    // TRIGGER KRITA SYNC with the current mode
+                    if (stackerNode && parameterNode && typeof syncToKrita !== 'undefined') {
+                        const currentMode = stackerNode.properties._rcStackerMode || "user";
+                        console.log(`[Nickname] Syncing to Krita after name change, mode=${currentMode}`);
+                        syncToKrita(stackerNode, parameterNode, currentMode);
+                    }
                 }
             }
         };
@@ -1894,6 +1965,16 @@ function processAllConnections() {
 
                 if (stacker) injectStackerListener(stacker, controller, parameterNode);
                 injectControllerListener(controller, stacker, parameterNode);
+
+                // NEW: Sync initial mode to Krita on page load/reconnect
+                if (stacker && parameterNode && typeof syncToKrita !== 'undefined') {
+                    const currentMode = stacker.properties._rcStackerMode || "user";
+                    console.log(`[Init] Syncing initial mode "${currentMode}" for Stacker ${stacker.id}`);
+                    // Small delay to ensure event listeners are fully attached
+                    setTimeout(() => {
+                        syncToKrita(stacker, parameterNode, currentMode);
+                    }, 100);
+                }
             }
         } finally {
             isProcessing = false;

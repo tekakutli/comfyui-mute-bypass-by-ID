@@ -1477,6 +1477,7 @@ app.registerExtension({
 let _ignoreGraphChange = false;
 let _hasPublished = false;
 let _activeRestoreTimer = null;
+window._isSyncing = false;
 
 // =========================================================
 // Stacker HTTP API SSE (WITH KRITA SYNC & SAFETY CHECKS)
@@ -1666,32 +1667,53 @@ function injectStackerTargetMode(stackerNode, parameterNode) {
 
     const defaultWidget = parameterNode?.widgets?.find(w => w.name === "default");
 
-    stackerNode._userPreferredDefault = defaultWidget ? defaultWidget.value : "mute";
+    if (!defaultWidget) {
+        console.log(`[Stacker] Parameter widget not ready, will retry`);
+        setTimeout(() => injectStackerTargetMode(stackerNode, parameterNode), 100);
+        return;
+    }
+
+    // CRITICAL: Store original callback BEFORE anything else
+    if (!defaultWidget._originalCallback) {
+        defaultWidget._originalCallback = defaultWidget.callback;
+        console.log(`[Stacker] Stored original callback: ${!!defaultWidget._originalCallback}`);
+    }
+
+    // Capture initial user preferred default from the Parameter's current value
+    stackerNode._userPreferredDefault = defaultWidget.value;
     stackerNode._hasTargetMode = true;
     console.log(`[Stacker] User preferred default = "${stackerNode._userPreferredDefault}"`);
 
+    // Method to update user preferred default from Parameter changes
     stackerNode.updateUserPreferredDefault = function() {
         const newValue = parameterNode?.widgets?.find(w => w.name === "default")?.value;
         if (newValue !== undefined && this._userPreferredDefault !== newValue) {
             this._userPreferredDefault = newValue;
-            console.log(`[Stacker] User preferred default updated to "${newValue}"`);
+            console.log(`[Stacker] User preferred default updated to "${newValue}" (manual change)`);
         }
     };
 
-    if (defaultWidget) {
-        if (!defaultWidget._originalCallback) {
-            defaultWidget._originalCallback = defaultWidget.callback;
-        }
+    // Wrap the callback ONLY if not already wrapped
+    if (!defaultWidget._isWrapped) {
+        defaultWidget._isWrapped = true;
+        const originalCallback = defaultWidget._originalCallback;
 
         defaultWidget.callback = function(value) {
-            const isInSync = defaultWidget.callback === null;
-            if (!isInSync && stackerNode && stackerNode.updateUserPreferredDefault) {
-                if (defaultWidget._originalCallback) defaultWidget._originalCallback(value);
-                stackerNode.updateUserPreferredDefault();
-            } else if (defaultWidget._originalCallback) {
-                defaultWidget._originalCallback(value);
+            // Always call original callback first for UI
+            if (originalCallback) {
+                originalCallback(value);
+            }
+
+            // Update stacker's preferred default on manual changes
+            if (stackerNode && stackerNode.updateUserPreferredDefault) {
+                // Small delay to ensure the value is fully set
+                setTimeout(() => {
+                    stackerNode.updateUserPreferredDefault();
+                    console.log(`[Stacker] Manual change detected, updated preferred default to "${value}"`);
+                }, 10);
             }
         };
+        console.log(`[Stacker] Wrapped callback for Parameter ${parameterNode.id}`);
     }
 }
 
@@ -1702,10 +1724,8 @@ function injectStackerTargetMode(stackerNode, parameterNode) {
 function syncToKrita(stackerNode, parameterNode, mode) {
     if (!parameterNode) return;
 
-    // Reset blocker for this click
     resetBlocker();
 
-    // Cancel any pending timer
     if (_activeRestoreTimer) {
         clearTimeout(_activeRestoreTimer);
         _activeRestoreTimer = null;
@@ -1720,7 +1740,7 @@ function syncToKrita(stackerNode, parameterNode, mode) {
     const zeroWidthSpace = "\u200B";
     const restoreValue = stackerNode._userPreferredDefault || "mute";
 
-    // Store original callback permanently
+    // CRITICAL: Store original callback ONCE, never overwrite
     if (!defaultWidget._originalCallback) {
         defaultWidget._originalCallback = defaultWidget.callback;
     }
@@ -1729,7 +1749,9 @@ function syncToKrita(stackerNode, parameterNode, mode) {
     // TEMPORARILY remove callback to prevent corruption
     defaultWidget.callback = null;
 
-    // Phase 1: Set default to mode (Krita sees this)
+    window._isSyncing = true;
+
+    // Phase 1: Set default to mode
     defaultWidget.value = mode;
 
     // Toggle name to trigger Krita reload
@@ -1745,13 +1767,12 @@ function syncToKrita(stackerNode, parameterNode, mode) {
     }
     _ignoreGraphChange = false;
 
-    // Clear any existing timer on the Stacker node (legacy cleanup)
     if (stackerNode._restoreTimer) {
         clearTimeout(stackerNode._restoreTimer);
         delete stackerNode._restoreTimer;
     }
 
-    // Phase 2: Restore after 50ms delay
+    // Phase 2: Restore after delay
     _activeRestoreTimer = setTimeout(() => {
         // Restore name silently
         nameWidget.value = originalName;
@@ -1759,14 +1780,16 @@ function syncToKrita(stackerNode, parameterNode, mode) {
         // Restore default silently to user's preferred value
         defaultWidget.value = restoreValue;
 
-        // Restore callback
+        // Restore the callback
         defaultWidget.callback = originalCallback;
+
+        window._isSyncing = false;
 
         app.canvas.setDirty(true, true);
         console.log(`[Sync] Timer restored default to "${restoreValue}"`);
 
         _activeRestoreTimer = null;
-    }, 50); // Fixed 50ms delay - long enough for Krita to process
+    }, 50);
 }
 
 // =========================================================
@@ -2045,6 +2068,8 @@ function onGraphChange() {
 // =========================================================
 
 function init() {
+    window._isSyncing = false;
+
     // Reset all flags on page load
     _ignoreGraphChange = false;
     _hasPublished = false;

@@ -1470,6 +1470,15 @@ app.registerExtension({
 });
 
 // =========================================================
+// COMPLETE STACKER CONTROLLER - FINAL PRODUCTION VERSION
+// =========================================================
+
+// Global flags
+let _ignoreGraphChange = false;
+let _hasPublished = false;
+let _activeRestoreTimer = null;
+
+// =========================================================
 // Stacker HTTP API SSE (WITH KRITA SYNC & SAFETY CHECKS)
 // =========================================================
 (function() {
@@ -1626,7 +1635,6 @@ function getConnectedStacker(controllerNode) {
 // FIRST-PUBLISH-ONLY BLOCKER
 // =========================================================
 
-let _hasPublished = false;
 const _originalFetch = app.api.fetchApi;
 
 app.api.fetchApi = function(url, options) {
@@ -1688,7 +1696,7 @@ function injectStackerTargetMode(stackerNode, parameterNode) {
 }
 
 // =========================================================
-// SYNC FUNCTION - WITH FORCED PUBLISH
+// SYNC FUNCTION - WITH TIMER (NO ANIMATION FRAME)
 // =========================================================
 
 function syncToKrita(stackerNode, parameterNode, mode) {
@@ -1696,6 +1704,12 @@ function syncToKrita(stackerNode, parameterNode, mode) {
 
     // Reset blocker for this click
     resetBlocker();
+
+    // Cancel any pending timer
+    if (_activeRestoreTimer) {
+        clearTimeout(_activeRestoreTimer);
+        _activeRestoreTimer = null;
+    }
 
     const defaultWidget = parameterNode.widgets?.find(w => w.name === "default");
     const nameWidget = parameterNode.widgets?.find(w => w.name === "name");
@@ -1725,18 +1739,20 @@ function syncToKrita(stackerNode, parameterNode, mode) {
     }
 
     // Dispatch graphChanged
+    _ignoreGraphChange = true;
     if (app.api && app.api.dispatchEvent) {
         app.api.dispatchEvent(new CustomEvent('graphChanged'));
     }
+    _ignoreGraphChange = false;
 
-    // Clear any existing timer on the Stacker node
+    // Clear any existing timer on the Stacker node (legacy cleanup)
     if (stackerNode._restoreTimer) {
         clearTimeout(stackerNode._restoreTimer);
+        delete stackerNode._restoreTimer;
     }
 
-    // Phase 2: Set a timer ON THE STACKER NODE to restore the default
-    // This timer is independent of mouse events and runs on its own schedule
-    stackerNode._restoreTimer = setTimeout(() => {
+    // Phase 2: Restore after 50ms delay
+    _activeRestoreTimer = setTimeout(() => {
         // Restore name silently
         nameWidget.value = originalName;
 
@@ -1749,15 +1765,21 @@ function syncToKrita(stackerNode, parameterNode, mode) {
         app.canvas.setDirty(true, true);
         console.log(`[Sync] Timer restored default to "${restoreValue}"`);
 
-        delete stackerNode._restoreTimer;
+        _activeRestoreTimer = null;
     }, 50); // Fixed 50ms delay - long enough for Krita to process
 }
 
 // =========================================================
-// INJECT STACKER LISTENER
+// INJECT STACKER LISTENER - IDEMPOTENT
 // =========================================================
 
 function injectStackerListener(stackerNode, controllerNode, parameterNode) {
+    // If we already have a working wrapper, skip entirely
+    if (stackerNode._originalOnMouseDown && stackerNode.onMouseDown !== stackerNode._originalOnMouseDown) {
+        // Wrapper already exists, do nothing
+        return;
+    }
+
     if (stackerNode._hasListener) return;
 
     if (parameterNode && !stackerNode._hasTargetMode) {
@@ -1785,7 +1807,7 @@ function injectStackerListener(stackerNode, controllerNode, parameterNode) {
     };
 
     stackerNode._hasListener = true;
-    console.log(`[Inject] Stacker ${stackerNode.id} -> attached`);
+    console.log(`[Inject] Stacker ${stackerNode.id} -> attached once`);
 }
 
 // =========================================================
@@ -1914,6 +1936,12 @@ let isProcessing = false;
 let processDebounceTimer = null;
 
 function processAllConnections() {
+    // Skip if this graph change was triggered by our own sync
+    if (_ignoreGraphChange) {
+        console.log("[Stacker Bridge] Skipping processAllConnections (caused by own sync)");
+        return;
+    }
+
     if (isProcessing) return;
     if (processDebounceTimer) clearTimeout(processDebounceTimer);
 
@@ -1966,7 +1994,7 @@ function processAllConnections() {
                 if (stacker) injectStackerListener(stacker, controller, parameterNode);
                 injectControllerListener(controller, stacker, parameterNode);
 
-                // NEW: Sync initial mode to Krita on page load/reconnect
+                // Sync initial mode to Krita on page load/reconnect
                 if (stacker && parameterNode && typeof syncToKrita !== 'undefined') {
                     const currentMode = stacker.properties._rcStackerMode || "user";
                     console.log(`[Init] Syncing initial mode "${currentMode}" for Stacker ${stacker.id}`);
@@ -1984,28 +2012,72 @@ function processAllConnections() {
 }
 
 // =========================================================
+// HASH-BASED GRAPH CHANGE DETECTION
+// =========================================================
+
+let lastGraphHash = "";
+let graphChangeTimer = null;
+
+function getGraphHash() {
+    const nodes = app.graph._nodes.map(n => `${n.id}:${n.comfyClass}`).sort().join(",");
+    const links = Object.values(app.graph.links).map(l => `${l.origin_id}->${l.target_id}`).sort().join(",");
+    return nodes + "|" + links;
+}
+
+function onGraphChange() {
+    const newHash = getGraphHash();
+    if (newHash === lastGraphHash) {
+        console.log("[Stacker Bridge] Graph changed but structure unchanged, skipping");
+        return;
+    }
+    lastGraphHash = newHash;
+
+    if (graphChangeTimer) clearTimeout(graphChangeTimer);
+    graphChangeTimer = setTimeout(() => {
+        console.log("[Stacker Bridge] Graph structure changed, reprocessing...");
+        processAllConnections();
+        graphChangeTimer = null;
+    }, 150);
+}
+
+// =========================================================
 // INITIALIZATION
 // =========================================================
 
 function init() {
+    // Reset all flags on page load
+    _ignoreGraphChange = false;
+    _hasPublished = false;
+    if (_activeRestoreTimer) {
+        clearTimeout(_activeRestoreTimer);
+        _activeRestoreTimer = null;
+    }
+
+    lastGraphHash = getGraphHash();
     processAllConnections();
 
     if (app.graph && app.graph.change) {
         const originalChange = app.graph.change;
         app.graph.change = function() {
             const result = originalChange.apply(this, arguments);
-            setTimeout(processAllConnections, 150);
+            onGraphChange();
             return result;
         };
     }
 
     if (app.graph && app.graph.on) {
-        app.graph.on("nodeAdded", () => setTimeout(processAllConnections, 150));
-        app.graph.on("nodeRemoved", () => setTimeout(processAllConnections, 150));
+        app.graph.on("nodeAdded", onGraphChange);
+        app.graph.on("nodeRemoved", onGraphChange);
+        app.graph.on("linkAdd", onGraphChange);
+        app.graph.on("linkRemove", onGraphChange);
     }
 
-    window.addEventListener('load', () => setTimeout(processAllConnections, 500));
-    console.log("[Stacker Bridge] Active - with forced publish");
+    window.addEventListener('load', () => {
+        lastGraphHash = getGraphHash();
+        setTimeout(processAllConnections, 500);
+    });
+
+    console.log("[Stacker Bridge] Active - with timer restoration and hash-based change detection");
 }
 
 if (typeof app !== 'undefined' && app.graph) {

@@ -1,6 +1,6 @@
 from .remote_control import RemoteControl, RemoteControlMulti, RemoteSwitch, RemoteSwitchMulti, RemoteStacker
 from .stacker_mode_controller import StackerModeController
-from . import stacker_endpoint
+from . import metacontroller_endpoint
 
 NODE_CLASS_MAPPINGS = {
     "RemoteControl": RemoteControl,

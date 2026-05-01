@@ -7,7 +7,7 @@ import server
 # Store SSE queues for each client
 _sse_queues = {}
 
-@server.PromptServer.instance.routes.get('/stacker/events')
+@server.PromptServer.instance.routes.get('/metacontroller/events')
 async def stacker_events(request):
     """SSE endpoint - client keeps this connection open"""
     client_id = id(request)
@@ -38,7 +38,7 @@ async def stacker_events(request):
 
     return response
 
-@server.PromptServer.instance.routes.post('/stacker/set_mode')
+@server.PromptServer.instance.routes.post('/metacontroller/set_mode')
 async def set_stacker_mode(request):
     try:
         data = await request.json()
@@ -64,7 +64,7 @@ async def set_stacker_mode(request):
     except Exception as e:
         return web.json_response({'error': str(e)}, status=500)
 
-@server.PromptServer.instance.routes.get('/stacker/get_pending')
+@server.PromptServer.instance.routes.get('/metacontroller/get_pending')
 async def get_pending(request):
     """Fallback for clients without SSE"""
     node_id = request.query.get('node_id')

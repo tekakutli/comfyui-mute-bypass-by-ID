@@ -1480,7 +1480,7 @@ let _activeRestoreTimer = null;
 window._isSyncing = false;
 
 // =========================================================
-// Stacker HTTP API SSE (WITH KRITA SYNC & SAFETY CHECKS)
+// Metacontroller HTTP API SSE (WITH KRITA SYNC & SAFETY CHECKS)
 // =========================================================
 (function() {
     let eventSource = null;
@@ -1528,7 +1528,7 @@ window._isSyncing = false;
             eventSource.close();
         }
 
-        eventSource = new EventSource('/stacker/events');
+        eventSource = new EventSource('/metacontroller/events');
 
         eventSource.onmessage = function(event) {
             try {
@@ -1538,7 +1538,7 @@ window._isSyncing = false;
                 );
 
                 if (stacker && data.mode) {
-                    console.log(`[Stacker SSE] Applying mode ${data.mode} to node ${data.node_id}`);
+                    console.log(`[Metacontroller SSE] Applying mode ${data.mode} to node ${data.node_id}`);
 
                     // Update the stacker's mode
                     stacker.properties._rcStackerMode = data.mode;
@@ -1554,10 +1554,10 @@ window._isSyncing = false;
                     if (controller) {
                         const parameterNode = safeGetConnectedParameter(controller);
                         if (parameterNode && typeof syncToKrita !== 'undefined') {
-                            console.log(`[Stacker SSE] Syncing to Krita with mode ${data.mode}`);
+                            console.log(`[Metacontroller SSE] Syncing to Krita with mode ${data.mode}`);
                             syncToKrita(stacker, parameterNode, data.mode);
                         } else if (parameterNode) {
-                            console.log(`[Stacker SSE] syncToKrita not yet defined, will retry`);
+                            console.log(`[Metacontroller SSE] syncToKrita not yet defined, will retry`);
                             // Retry after a short delay
                             setTimeout(() => {
                                 if (typeof syncToKrita !== 'undefined') {
@@ -1568,12 +1568,12 @@ window._isSyncing = false;
                     }
                 }
             } catch(e) {
-                console.error("[Stacker SSE] Error:", e);
+                console.error("[Metacontroller SSE] Error:", e);
             }
         };
 
         eventSource.onerror = function() {
-            console.warn("[Stacker SSE] Connection lost, reconnecting in 2s...");
+            console.warn("[Metacontroller SSE] Connection lost, reconnecting in 2s...");
             if (eventSource) {
                 eventSource.close();
             }
@@ -1581,7 +1581,7 @@ window._isSyncing = false;
             setTimeout(connectSSE, 2000);
         };
 
-        console.log("[Stacker SSE] Connected");
+        console.log("[Metacontroller SSE] Connected");
     }
 
     // Start SSE when app is ready
@@ -2008,7 +2008,7 @@ function processAllConnections() {
 
                 if (parameterNode && parameterNode.setName && nicknameWidget) {
                     const nickname = nicknameWidget.value || "";
-                    const newName = stackerId && nickname ? `${nickname}_stacker_${stackerId}` : (stackerId ? `stacker_${stackerId}` : (nickname || "mode"));
+                    const newName = stackerId && nickname ? `${nickname}_metacontroller_${stackerId}` : (stackerId ? `metacontroller_${stackerId}` : (nickname || "mode"));
                     if (parameterNode.widgets?.find(w => w.name === "name")?.value !== newName) {
                         parameterNode.setName(newName, false);
                     }

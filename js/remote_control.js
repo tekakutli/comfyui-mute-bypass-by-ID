@@ -1470,18 +1470,19 @@ app.registerExtension({
 });
 
 // =========================================================
-// METACONTROLLER - GETTER OVERRIDE APPROACH
+// METACONTROLLER - GETTER OVERRIDE APPROACH (EXPERIMENTAL)
 // =========================================================
 
 // Global blocker state
 let _hasPublished = false;
+let _lastMode = null;                           // <-- ADDED: stores last mode for getter
 
 // Helper: find connected Mode Controller for a Stacker
 function getConnectedModeController(stackerNode) {
     if (!stackerNode.inputs) return null;
     for (const input of stackerNode.inputs) {
         if (input.name === "mode_signal" && input.link !== null) {
-            const link = app.graph.linksinput.link;
+            const link = app.graph.links[input.link];
             if (link) {
                 const sourceNode = app.graph.getNodeById(link.origin_id);
                 if (sourceNode && sourceNode.comfyClass === "StackerModeController") {
@@ -1543,12 +1544,14 @@ function installGetterOverride(parameterNode) {
     // Replace the getter
     Object.defineProperty(defaultWidget, "value", {
         get: function() {
+            // ALWAYS return the last known mode to Krita, never the real value
             if (_kritaVisibleValue !== null) {
                 console.log(`[Getter] Krita reading: "${_kritaVisibleValue}" (override active)`);
                 return _kritaVisibleValue;
             }
-            console.log(`[Getter] Krita reading: "${_realDefaultValue}" (real value)`);
-            return _realDefaultValue;
+            // FALLBACK to last mode (if any) instead of real value   <-- CHANGED
+            console.log(`[Getter] Krita reading: "${_lastMode || _realDefaultValue}" (fallback)`);
+            return _lastMode || _realDefaultValue;                    // <-- CHANGED (was: return _realDefaultValue)
         },
         set: function(newValue) {
             console.log(`[Widget] Real default changed from "${_realDefaultValue}" to "${newValue}"`);
@@ -1572,7 +1575,7 @@ function setKritaVisibleDefault(mode, duration = 500) {
 
     window._clearOverrideTimer = setTimeout(() => {
         _kritaVisibleValue = null;
-        console.log(`[Krita] Override cleared, now sees real default "${_realDefaultValue}"`);
+        console.log(`[Krita] Override cleared, now sees fallback "${_lastMode || _realDefaultValue}"`);
     }, duration);
 }
 
@@ -1606,6 +1609,7 @@ function resetBlocker() {
 function syncToKrita(stackerNode, parameterNode, mode) {
     if (!parameterNode) return;
 
+    _lastMode = mode;                                 // <-- ADDED: store last mode for getter
     resetBlocker();
 
     // Install getter override if not already installed

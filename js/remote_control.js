@@ -1470,15 +1470,18 @@ app.registerExtension({
 });
 
 // =========================================================
-// METACONTROLLER - RUNTIME OVERRIDE SYSTEM (DIRECT PUBLISH)
+// METACONTROLLER - GETTER OVERRIDE APPROACH
 // =========================================================
+
+// Global blocker state
+let _hasPublished = false;
 
 // Helper: find connected Mode Controller for a Stacker
 function getConnectedModeController(stackerNode) {
     if (!stackerNode.inputs) return null;
     for (const input of stackerNode.inputs) {
         if (input.name === "mode_signal" && input.link !== null) {
-            const link = app.graph.links[input.link];
+            const link = app.graph.linksinput.link;
             if (link) {
                 const sourceNode = app.graph.getNodeById(link.origin_id);
                 if (sourceNode && sourceNode.comfyClass === "StackerModeController") {
@@ -1522,92 +1525,162 @@ function getConnectedParameterNode(stackerNode) {
 }
 
 // =========================================================
-// DIRECT PUBLISH FUNCTION (BYPASS DEBOUNCE)
+// GETTER OVERRIDE FOR PARAMETER NODE
 // =========================================================
-async function directPublishToKrita(parameterNodeId, mode) {
-    try {
-        const prompt = await app.graphToPrompt();
 
-        // Apply override directly to the workflow
-        const paramNode = prompt.output.nodes.find(n => n.id === parameterNodeId);
-        if (paramNode) {
-            if (!paramNode.widgets) paramNode.widgets = [];
-            let defaultW = paramNode.widgets.find(w => w.name === "default");
-            if (!defaultW) {
-                defaultW = { name: "default", type: "COMBO" };
-                paramNode.widgets.push(defaultW);
+let _kritaVisibleValue = null;
+let _realDefaultValue = null;
+
+function installGetterOverride(parameterNode) {
+    if (parameterNode._getterInstalled) return;
+
+    const defaultWidget = parameterNode.widgets?.find(w => w.name === "default");
+    if (!defaultWidget) return;
+
+    // Store real value
+    _realDefaultValue = defaultWidget.value;
+
+    // Replace the getter
+    Object.defineProperty(defaultWidget, "value", {
+        get: function() {
+            if (_kritaVisibleValue !== null) {
+                console.log(`[Getter] Krita reading: "${_kritaVisibleValue}" (override active)`);
+                return _kritaVisibleValue;
             }
-            defaultW.value = mode;
-            console.log(`[Direct] Set workflow default to "${mode}"`);
-        }
+            console.log(`[Getter] Krita reading: "${_realDefaultValue}" (real value)`);
+            return _realDefaultValue;
+        },
+        set: function(newValue) {
+            console.log(`[Widget] Real default changed from "${_realDefaultValue}" to "${newValue}"`);
+            _realDefaultValue = newValue;
+            parameterNode.setDirtyCanvas(true, true);
+        },
+        configurable: true
+    });
 
-        // Publish directly
-        const response = await api.fetchApi("/api/etn/workflow/publish", {
-            method: "POST",
-            body: JSON.stringify({
-                name: "ComfyUI Web",
-                client_id: api.clientId,
-                workflow: prompt.output,
-                runtime_overrides: {}
-            }, null, 2)
-        });
-        console.log(`[Direct] Published with mode "${mode}"`);
-        return true;
-    } catch(e) {
-        console.error("[Direct] Publish failed:", e);
-        return false;
+    parameterNode._getterInstalled = true;
+    console.log(`[Getter] Override installed for Parameter ${parameterNode.id}`);
+}
+
+function setKritaVisibleDefault(mode, duration = 500) {
+    _kritaVisibleValue = mode;
+    console.log(`[Krita] Now sees default as "${mode}" for ${duration}ms`);
+
+    if (window._clearOverrideTimer) {
+        clearTimeout(window._clearOverrideTimer);
+    }
+
+    window._clearOverrideTimer = setTimeout(() => {
+        _kritaVisibleValue = null;
+        console.log(`[Krita] Override cleared, now sees real default "${_realDefaultValue}"`);
+    }, duration);
+}
+
+// =========================================================
+// FIRST-PUBLISH-ONLY BLOCKER
+// =========================================================
+
+const _originalFetch = app.api.fetchApi;
+
+app.api.fetchApi = function(url, options) {
+    if (url === "/api/etn/workflow/publish") {
+        if (_hasPublished) {
+            console.log(`[Blocker] 🔥 Blocked duplicate publish`);
+            return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+        }
+        _hasPublished = true;
+        console.log(`[Blocker] ✅ Allowed first publish`);
+        return _originalFetch.apply(this, arguments);
+    }
+    return _originalFetch.apply(this, arguments);
+};
+
+function resetBlocker() {
+    _hasPublished = false;
+}
+
+// =========================================================
+// CORE SYNC FUNCTION
+// =========================================================
+
+function syncToKrita(stackerNode, parameterNode, mode) {
+    if (!parameterNode) return;
+
+    resetBlocker();
+
+    // Install getter override if not already installed
+    installGetterOverride(parameterNode);
+
+    const nameWidget = parameterNode.widgets?.find(w => w.name === "name");
+    if (!nameWidget) return;
+
+    const originalName = nameWidget.value;
+    const zeroWidthSpace = "\u200B";
+
+    console.log(`[Sync] Mode: "${mode}"`);
+
+    // Tell Krita to see this mode (via getter override)
+    setKritaVisibleDefault(mode, 500);
+
+    // Toggle name to trigger Krita reload
+    nameWidget.value = originalName + zeroWidthSpace;
+    if (nameWidget.callback) nameWidget.callback(nameWidget.value);
+
+    // Force graph change
+    if (app.api && app.api.dispatchEvent) {
+        app.api.dispatchEvent(new CustomEvent('graphChanged'));
+    }
+
+    // Restore name after delay
+    setTimeout(() => {
+        nameWidget.value = originalName;
+        if (nameWidget.callback) nameWidget.callback(originalName);
+        app.canvas.setDirty(true, true);
+        console.log(`[Sync] Complete`);
+    }, 100);
+}
+
+// =========================================================
+// STACKER NODE - USER PREFERRED DEFAULT (for UI display)
+// =========================================================
+
+function injectStackerTargetMode(stackerNode, parameterNode) {
+    if (stackerNode._hasTargetMode) return;
+
+    const defaultWidget = parameterNode?.widgets?.find(w => w.name === "default");
+    stackerNode._userPreferredDefault = defaultWidget ? defaultWidget.value : "mute";
+    stackerNode._hasTargetMode = true;
+    console.log(`[Stacker] User preferred default = "${stackerNode._userPreferredDefault}" (UI only)`);
+
+    stackerNode.updateUserPreferredDefault = function() {
+        const newValue = parameterNode?.widgets?.find(w => w.name === "default")?.value;
+        if (newValue !== undefined && this._userPreferredDefault !== newValue) {
+            this._userPreferredDefault = newValue;
+            console.log(`[Stacker] Updated to "${newValue}" (manual change)`);
+        }
+    };
+
+    if (defaultWidget) {
+        const originalCallback = defaultWidget.callback;
+        defaultWidget.callback = function(value) {
+            if (originalCallback) originalCallback(value);
+            if (stackerNode && stackerNode.updateUserPreferredDefault) {
+                stackerNode.updateUserPreferredDefault();
+            }
+        };
     }
 }
 
 // =========================================================
-// CORE FUNCTION: Apply mode via direct publish
-// =========================================================
-let _lastModeCall = 0;
-let _pendingMode = null;
-
-window.applyModeToParameter = function(stackerNode, mode) {
-    const now = Date.now();
-
-    // If called within 50ms of the last call with the same mode, debounce
-    if (_lastModeCall && (now - _lastModeCall) < 50) {
-        _pendingMode = mode;
-        console.log(`[Metacontroller] Debounced, will retry mode "${mode}"`);
-        return;
-    }
-
-    _lastModeCall = now;
-    _pendingMode = null;
-
-    const parameterNode = getConnectedParameterNode(stackerNode);
-    if (!parameterNode) {
-        console.warn(`[Metacontroller] No Parameter node for Stacker ${stackerNode.id}`);
-        return false;
-    }
-
-    console.log(`[Metacontroller] Applying mode "${mode}" to Parameter ${parameterNode.id}`);
-
-    if (typeof window.setParameterOverride === 'function') {
-        window.setParameterOverride(parameterNode.id, "Metacontroller", mode);
-    }
-
-    // After 20ms, check if we have a pending mode
-    setTimeout(() => {
-        if (_pendingMode && _pendingMode !== mode) {
-            console.log(`[Metacontroller] Processing pending mode "${_pendingMode}"`);
-            const pending = _pendingMode;
-            _pendingMode = null;
-            window.applyModeToParameter(stackerNode, pending);
-        }
-    }, 50);
-
-    return true;
-};
-
-// =========================================================
 // INJECT STACKER LISTENER
 // =========================================================
-function injectStackerListener(stackerNode, controllerNode) {
+
+function injectStackerListener(stackerNode, controllerNode, parameterNode) {
     if (stackerNode._hasListener) return;
+
+    if (parameterNode && !stackerNode._hasTargetMode) {
+        injectStackerTargetMode(stackerNode, parameterNode);
+    }
 
     if (!stackerNode._originalOnMouseDown) {
         stackerNode._originalOnMouseDown = stackerNode.onMouseDown;
@@ -1622,19 +1695,22 @@ function injectStackerListener(stackerNode, controllerNode) {
             controllerNode._onStackerModeChanged(newMode);
         }
 
-        window.applyModeToParameter(this, newMode);
+        if (parameterNode) {
+            syncToKrita(this, parameterNode, newMode);
+        }
 
         return result;
     };
 
     stackerNode._hasListener = true;
-    console.log(`[Metacontroller] Stacker ${stackerNode.id} -> attached`);
+    console.log(`[Inject] Stacker ${stackerNode.id} -> attached`);
 }
 
 // =========================================================
 // INJECT CONTROLLER LISTENER
 // =========================================================
-function injectControllerListener(controllerNode, stackerNode) {
+
+function injectControllerListener(controllerNode, stackerNode, parameterNode) {
     if (controllerNode._hasListener) return;
 
     const modeWidget = controllerNode.widgets?.find(w => w.name === "mode");
@@ -1646,7 +1722,7 @@ function injectControllerListener(controllerNode, stackerNode) {
                 stackerNode.properties._rcStackerMode = value;
                 if (window._rcStackerApplyGlobal) window._rcStackerApplyGlobal(stackerNode);
                 app.canvas.setDirty(true, true);
-                window.applyModeToParameter(stackerNode, value);
+                if (parameterNode) syncToKrita(stackerNode, parameterNode, value);
             }
         };
     }
@@ -1656,8 +1732,6 @@ function injectControllerListener(controllerNode, stackerNode) {
         const originalCallback = nicknameWidget.callback;
         nicknameWidget.callback = function(value) {
             if (originalCallback) originalCallback(value);
-
-            const parameterNode = stackerNode ? getConnectedParameterNode(stackerNode) : null;
             if (parameterNode && parameterNode.setName) {
                 const stackerId = stackerNode ? String(stackerNode.id) : "";
                 let newName = stackerId && value ? `${value}_metacontroller_${stackerId}` : (stackerId ? `metacontroller_${stackerId}` : (value || "mode"));
@@ -1666,9 +1740,9 @@ function injectControllerListener(controllerNode, stackerNode) {
                     nameWidget.value = newName;
                     if (nameWidget.callback) nameWidget.callback(newName);
                     app.canvas.setDirty(true, true);
-                    if (stackerNode) {
+                    if (stackerNode && parameterNode) {
                         const currentMode = stackerNode.properties._rcStackerMode || "user";
-                        window.applyModeToParameter(stackerNode, currentMode);
+                        syncToKrita(stackerNode, parameterNode, currentMode);
                     }
                 }
             }
@@ -1681,18 +1755,17 @@ function injectControllerListener(controllerNode, stackerNode) {
             modeWidget.value = mode;
             if (modeWidget.callback) modeWidget.callback(mode);
         }
-        if (stackerNode) {
-            window.applyModeToParameter(stackerNode, mode);
-        }
+        if (parameterNode && stackerNode) syncToKrita(stackerNode, parameterNode, mode);
     };
 
     controllerNode._hasListener = true;
-    console.log(`[Metacontroller] Controller ${controllerNode.id} -> attached`);
+    console.log(`[Inject] Controller ${controllerNode.id} -> attached`);
 }
 
 // =========================================================
 // INJECT SETNAME
 // =========================================================
+
 function injectParameterSetName(parameterNode) {
     if (parameterNode._hasSetName) return;
     if (parameterNode.setName) return;
@@ -1716,6 +1789,7 @@ function injectParameterSetName(parameterNode) {
 // =========================================================
 // CLEANUP & PROCESSING
 // =========================================================
+
 function cleanupAllInjections() {
     const stackers = app.graph._nodes.filter(n => n.comfyClass === "RemoteStacker");
     for (const stacker of stackers) {
@@ -1724,6 +1798,9 @@ function cleanupAllInjections() {
         }
         delete stacker._originalOnMouseDown;
         delete stacker._hasListener;
+        delete stacker._hasTargetMode;
+        delete stacker._userPreferredDefault;
+        delete stacker.updateUserPreferredDefault;
     }
 
     const controllers = app.graph._nodes.filter(n => n.comfyClass === "StackerModeController");
@@ -1738,6 +1815,7 @@ function cleanupAllInjections() {
         if (param.setName && param.setName.toString().includes('Parameter name updated')) {
             delete param.setName;
         }
+        // Note: we don't delete _getterInstalled because it's harmless
     }
 }
 
@@ -1767,6 +1845,8 @@ function processAllConnections() {
                                 if (sourceNode && sourceNode.comfyClass === "ETN_Parameter") {
                                     parameterNode = sourceNode;
                                     injectParameterSetName(parameterNode);
+                                    // Install getter override on the Parameter node
+                                    installGetterOverride(parameterNode);
                                 }
                             }
                         }
@@ -1794,8 +1874,8 @@ function processAllConnections() {
                     }
                 }
 
-                if (stacker) injectStackerListener(stacker, controller);
-                injectControllerListener(controller, stacker);
+                if (stacker) injectStackerListener(stacker, controller, parameterNode);
+                injectControllerListener(controller, stacker, parameterNode);
             }
         } finally {
             isProcessing = false;
@@ -1807,6 +1887,7 @@ function processAllConnections() {
 // =========================================================
 // HASH-BASED GRAPH CHANGE DETECTION
 // =========================================================
+
 let lastGraphHash = "";
 let graphChangeTimer = null;
 
@@ -1818,9 +1899,7 @@ function getGraphHash() {
 
 function onGraphChange() {
     const newHash = getGraphHash();
-    if (newHash === lastGraphHash) {
-        return;
-    }
+    if (newHash === lastGraphHash) return;
     lastGraphHash = newHash;
 
     if (graphChangeTimer) clearTimeout(graphChangeTimer);
@@ -1834,6 +1913,7 @@ function onGraphChange() {
 // =========================================================
 // SSE CONNECTION FOR METACONTROLLER
 // =========================================================
+
 (function() {
     let eventSource = null;
 
@@ -1850,7 +1930,11 @@ function onGraphChange() {
                     stacker.properties._rcStackerMode = data.mode;
                     if (window._rcStackerApplyGlobal) window._rcStackerApplyGlobal(stacker);
                     app.canvas.setDirty(true, true);
-                    window.applyModeToParameter(stacker, data.mode);
+
+                    const parameterNode = getConnectedParameterNode(stacker);
+                    if (parameterNode) {
+                        syncToKrita(stacker, parameterNode, data.mode);
+                    }
                 }
             } catch(e) { console.error("[Metacontroller]", e); }
         };
@@ -1879,6 +1963,7 @@ window._rcStackerApplyGlobal = _rcStackerApplyGlobal;
 // =========================================================
 // INITIALIZATION
 // =========================================================
+
 function init() {
     lastGraphHash = getGraphHash();
     processAllConnections();
@@ -1904,11 +1989,12 @@ function init() {
         setTimeout(processAllConnections, 500);
     });
 
-    console.log("[Metacontroller] Active - direct publish mode");
+    console.log("[Metacontroller] Active - GETTER OVERRIDE APPROACH");
 }
 
-if (typeof app !== 'undefined' && app.graph) init();
-else {
+if (typeof app !== 'undefined' && app.graph) {
+    init();
+} else {
     const waitForApp = setInterval(() => {
         if (typeof app !== 'undefined' && app.graph) {
             clearInterval(waitForApp);

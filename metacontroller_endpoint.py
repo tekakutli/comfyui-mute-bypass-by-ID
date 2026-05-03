@@ -1,4 +1,4 @@
-# stacker_endpoint.py
+# metacontroller_endpoint.py
 import json
 import asyncio
 from aiohttp import web
@@ -63,6 +63,7 @@ async def set_stacker_mode(request):
         return web.json_response({'status': 'success', 'mode': mode, 'node_id': node_id})
     except Exception as e:
         return web.json_response({'error': str(e)}, status=500)
+
 
 @server.PromptServer.instance.routes.get('/metacontroller/get_pending')
 async def get_pending(request):
